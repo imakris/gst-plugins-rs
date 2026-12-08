@@ -118,13 +118,18 @@ jobs:
       - name: Prepare the Windows GStreamer SDK
         if: runner.os == 'Windows'
         run: python ci/varinomics/release.py windows-sdk --output "$RUNNER_TEMP/gstreamer-sdk"
-      - name: Build, compare against upstream, and package
+      - name: Build, compare against upstream, and package (Linux)
+        if: runner.os == 'Linux'
         env:
           COMPONENT_TARGET: ${{ matrix.target }}
-        run: |
-          sdk=()
-          if [[ "$RUNNER_OS" == Windows ]]; then sdk=(--sdk "$RUNNER_TEMP/gstreamer-sdk"); fi
-          python ci/varinomics/release.py build --target "$COMPONENT_TARGET" --work "$RUNNER_TEMP/rtp-work" --source "$RUNNER_TEMP/rtp-source" --output "$RUNNER_TEMP/rtp-binary" "${sdk[@]}"
+        run: python ci/varinomics/release.py build --target "$COMPONENT_TARGET" --work "$RUNNER_TEMP/rtp-work" --source "$RUNNER_TEMP/rtp-source" --output "$RUNNER_TEMP/rtp-binary"
+      - name: Build, compare against upstream, and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          COMPONENT_TARGET: ${{ matrix.target }}
+        # Git Bash prepends its own link.exe to PATH, hiding the MSVC linker.
+        run: python ci/varinomics/release.py build --target "$env:COMPONENT_TARGET" --work "$env:RUNNER_TEMP/rtp-work" --source "$env:RUNNER_TEMP/rtp-source" --output "$env:RUNNER_TEMP/rtp-binary" --sdk "$env:RUNNER_TEMP/gstreamer-sdk"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: rtp-binary-${{ matrix.target }}

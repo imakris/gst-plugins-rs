@@ -240,7 +240,7 @@ def third_party_notices(destination, manifests, environment):
         for name, data in found.items():
             sha = hashlib.sha256(data).hexdigest()
             if data == standalone_license:
-                references.append(f"{name}: {sha} (see the accompanying LICENSE-MPL-2.0)")
+                references.append(f"{name}: {sha} (see the accompanying MPL-2.0 license file)")
                 continue
             documents.setdefault(sha, data)
             references.append(f"{name}: {sha}")
