@@ -94,6 +94,12 @@ const LOSS_INCREASE_FACTOR: f64 = 1.05;
 // Minimal duration between 2 updates on the lost based rate controller
 const DELAY_UPDATE_INTERVAL: Duration = Duration::milliseconds(100);
 
+// Active desktop capture has a minimum 15-fps tier; quiet refinement is spaced
+// at 500 ms. Its preceding burst consumes part of that interval, so use 250 ms
+// of actual sender silence to separate sparse bursts from active timing. The
+// first new burst must not inherit pre-gap groups or a mostly idle rate window.
+const SEND_IDLE_GAP: Duration = Duration::milliseconds(250);
+
 const ROUND_TRIP_TIME_WINDOW_SIZE: usize = 100;
 
 const fn ts2dur(t: gst::ClockTime) -> Duration {
@@ -306,7 +312,15 @@ struct Detector {
     loss_average: f64,
 
     // Estimator fields
+    estimator: Estimator,
     estimator_impl: Box<dyn EstimatorImpl>,
+
+    // Timing observations have their own lifetime; TWCC sequence numbers and
+    // the sender's bitrate budget continue across an application-limited gap.
+    last_departure: Option<Duration>,
+    measurement_start: Option<Duration>,
+    measurement_generation: u64,
+    delay_observation: u64,
 
     // Threshold fields
     threshold: Duration,
@@ -357,7 +371,12 @@ impl Detector {
             last_loss_update: None,
             loss_average: 0.,
 
+            estimator,
             estimator_impl: estimator.to_impl(),
+            last_departure: None,
+            measurement_start: None,
+            measurement_generation: 0,
+            delay_observation: 0,
 
             threshold: INITIAL_DEL_VAR_TH,
             last_threshold_update: None,
@@ -471,11 +490,47 @@ impl Detector {
         )
     }
 
-    fn update(&mut self, packets: &mut Vec<Packet>) {
-        self.update_rtts(packets);
+    fn restart_timing(&mut self, departure: Duration) {
+        let seqnum = self.twcc_extended_seqnum;
+        let observation = self.delay_observation;
+        let generation = self.measurement_generation.wrapping_add(1);
+        let loss_average = self.loss_average;
+        let last_loss_update = self.last_loss_update;
+        let clock = self.clock.clone();
+        *self = Self::new(self.estimator);
+        self.twcc_extended_seqnum = seqnum;
+        self.delay_observation = observation;
+        self.measurement_generation = generation;
+        // Loss remains independent of the discarded delay history. In
+        // particular, loss in this feedback batch must still reduce the rate.
+        self.loss_average = loss_average;
+        self.last_loss_update = last_loss_update;
+        self.clock = clock;
+        self.measurement_start = Some(departure);
+    }
+
+    // False means every packet belongs to an already retired timing interval.
+    fn update(&mut self, packets: &mut Vec<Packet>) -> bool {
         let mut lost_packets = 0.;
-        let n_packets = packets.len();
-        for pkt in packets {
+        let mut n_packets = 0;
+        for pkt in packets.iter_mut() {
+            if self
+                .measurement_start
+                .is_some_and(|start| pkt.departure < start)
+            {
+                continue;
+            }
+            if self
+                .last_departure
+                .is_some_and(|last| pkt.departure - last >= SEND_IDLE_GAP)
+            {
+                self.restart_timing(pkt.departure);
+            }
+            self.last_departure = Some(
+                self.last_departure
+                    .map_or(pkt.departure, |last| last.max(pkt.departure)),
+            );
+            n_packets += 1;
             // We know feedbacks packets will arrive "soon" after the packets they are reported for or considered
             // lost so we can make the assumption that
             let mut seqnum = pkt.seqnum + (self.twcc_extended_seqnum & !0xffff_u64);
@@ -561,7 +616,18 @@ impl Detector {
             }
         }
 
+        if n_packets == 0 {
+            return false;
+        }
+        // A single report can straddle the gap. Its current loss remains
+        // meaningful, but pre-gap packets cannot seed the new RTT window.
+        packets.retain(|pkt| {
+            self.measurement_start
+                .is_none_or(|start| pkt.departure >= start)
+        });
+        self.update_rtts(packets);
         self.compute_loss_average(lost_packets / n_packets as f64);
+        true
     }
 
     fn compute_loss_average(&mut self, loss_fraction: f64) {
@@ -640,6 +706,7 @@ impl Detector {
     }
 
     fn overuse_filter(&mut self) {
+        self.delay_observation = self.delay_observation.wrapping_add(1);
         let (th_usage, amplified_estimate) = self.compare_threshold();
 
         let now = Instant::now();
@@ -724,6 +791,7 @@ struct State {
     /// calculation of added value according to gcc section 5.5
     last_increase_on_delay: Option<Instant>,
     last_decrease_on_delay: Instant,
+    last_delay_observation: u64,
 
     /// Bitrate target based on loss for all video streams.
     target_bitrate_on_loss: Bitrate,
@@ -765,6 +833,7 @@ impl Default for State {
             ema: Default::default(),
             last_increase_on_delay: None,
             last_decrease_on_delay: Instant::now(),
+            last_delay_observation: 0,
             min_bitrate: DEFAULT_MIN_BITRATE,
             max_bitrate: DEFAULT_MAX_BITRATE,
             estimator,
@@ -1029,7 +1098,29 @@ impl State {
         }
     }
 
+    fn feedback(&mut self, bwe: &super::BandwidthEstimator, packets: &mut Vec<Packet>) -> bool {
+        let generation = self.detector.measurement_generation;
+        if !self.detector.update(packets) {
+            return false;
+        }
+        if self.detector.measurement_generation != generation {
+            self.ema = Default::default();
+            self.last_control_op = BandwidthEstimationOp::Hold;
+            self.last_increase_on_delay = Some(Instant::now());
+        }
+        let delay_changed = self.delay_control(bwe);
+        let loss_changed = self.loss_control(bwe);
+        delay_changed || loss_changed
+    }
+
     fn delay_control(&mut self, bwe: &super::BandwidthEstimator) -> bool {
+        // TWCC reports can contain no completed delay observation (a small
+        // burst, reordered packets, or only loss). Reusing an old Over state
+        // would repeatedly cut the budget using the sparse offered bitrate.
+        if self.last_delay_observation == self.detector.delay_observation {
+            return false;
+        }
+        self.last_delay_observation = self.detector.delay_observation;
         match self.detector.usage {
             NetworkUsage::Normal => match self.last_control_op {
                 BandwidthEstimationOp::Increase(..) | BandwidthEstimationOp::Hold => {
@@ -1233,10 +1324,7 @@ impl ObjectSubclass for BandwidthEstimator {
                                     let bitrate_changed = {
                                         let mut state = this.state.lock().unwrap();
 
-                                        state.detector.update(&mut packets);
-                                        let bitrate_updated_by_delay = state.delay_control(&bwe);
-                                        let bitrate_updated_by_loss = state.loss_control(&bwe);
-                                        let bitrate_changed = bitrate_updated_by_delay || bitrate_updated_by_loss;
+                                        let bitrate_changed = state.feedback(&bwe, &mut packets);
 
                                         if bitrate_changed {
                                             // So we don't have to hold the state mutex while logging.
@@ -1367,6 +1455,7 @@ impl ObjectImpl for BandwidthEstimator {
             "estimator" => {
                 let mut state = self.state.lock().unwrap();
                 state.estimator = value.get().unwrap();
+                state.detector.estimator = state.estimator;
                 state.detector.estimator_impl = state.estimator.to_impl()
             }
             _ => unimplemented!(),
@@ -1474,5 +1563,236 @@ mod tests {
         // the actual number of packets should be 2, but it depends on the window size,
         // so just ensure it is lower than 10, as it will be 100 if it is failing.
         assert!(detector.last_received_packets.len() < 10);
+    }
+}
+
+#[cfg(test)]
+mod desktop_idle_tests {
+    use super::*;
+
+    fn configured() -> (State, super::super::BandwidthEstimator) {
+        gst::init().unwrap();
+        let bwe = glib::Object::new::<super::super::BandwidthEstimator>();
+        let mut state = State::default();
+        state.min_bitrate = 300_000;
+        state.max_bitrate = 28_000_000;
+        state.estimated_bitrate = 4_000_000;
+        state.target_bitrate_on_delay = 4_000_000;
+        state.target_bitrate_on_loss = 4_000_000;
+        (state, bwe)
+    }
+
+    fn packet(seqnum: u64, departure: i64, arrival: i64, size: usize) -> Packet {
+        Packet {
+            seqnum,
+            departure: Duration::milliseconds(departure),
+            arrival: Duration::milliseconds(arrival),
+            size,
+        }
+    }
+
+    struct OveruseEstimate;
+    impl EstimatorImpl for OveruseEstimate {
+        fn update(&mut self, _: &PacketGroup, _: &PacketGroup) {}
+        fn estimate(&self) -> Duration {
+            Duration::milliseconds(20)
+        }
+        fn measure(&self) -> Duration {
+            Duration::milliseconds(20)
+        }
+    }
+
+    fn fresh_overuse(state: &mut State) {
+        state.detector.estimator_impl = Box::new(OveruseEstimate);
+        for _ in 0..3 {
+            state.detector.last_use_detector_update =
+                Instant::now() - std::time::Duration::from_millis(20);
+            state.detector.overuse_filter();
+        }
+        assert_eq!(state.detector.usage, NetworkUsage::Over);
+        state.last_decrease_on_delay = Instant::now() - std::time::Duration::from_millis(200);
+    }
+
+    fn received_rate(state: &mut State, bytes: usize, interval: i64) {
+        state.detector.last_received_packets.clear();
+        state
+            .detector
+            .update_last_received_packets(packet(1, 1000, 1002, bytes));
+        state.detector.update_last_received_packets(packet(
+            2,
+            1000 + interval,
+            1002 + interval,
+            bytes,
+        ));
+    }
+
+    // This case also compiles against the unmodified upstream module. The
+    // second assertion fails there: an already consumed Over observation cuts
+    // the rate again when only the sparse received-byte window has changed.
+    #[test]
+    fn stale_overuse_cannot_cut_again_for_sparse_traffic() {
+        let (mut state, bwe) = configured();
+        received_rate(&mut state, 12_000, 100);
+        fresh_overuse(&mut state);
+        assert!(state.delay_control(&bwe));
+        let proven = state.estimated_bitrate;
+        assert!(proven > state.min_bitrate);
+
+        received_rate(&mut state, 1_200, 600);
+        state.last_decrease_on_delay = Instant::now() - std::time::Duration::from_millis(200);
+        assert!(!state.delay_control(&bwe));
+        assert_eq!(state.estimated_bitrate, proven);
+    }
+
+    #[test]
+    fn new_delay_observations_still_reduce_a_congested_path() {
+        let (mut state, bwe) = configured();
+        received_rate(&mut state, 12_000, 100);
+        fresh_overuse(&mut state);
+        assert!(state.delay_control(&bwe));
+        let first = state.estimated_bitrate;
+
+        received_rate(&mut state, 8_000, 100);
+        fresh_overuse(&mut state);
+        assert!(state.delay_control(&bwe));
+        assert!(state.estimated_bitrate < first);
+    }
+
+    #[test]
+    fn idle_gap_restarts_observations_without_resetting_budget_or_pacer() {
+        let (mut state, bwe) = configured();
+        // Continue a stream approaching rollover, rather than starting with
+        // an ambiguous initial 16-bit sequence number.
+        state.detector.twcc_extended_seqnum = 65_533;
+        state.feedback(&bwe, &mut vec![packet(65_534, 1_000, 1_002, 1_200)]);
+        fresh_overuse(&mut state);
+        state.last_delay_observation = state.detector.delay_observation;
+        state.ema.update(100_000u32);
+        state.budget_offset = -123;
+        state
+            .buffers
+            .push_back(gst::Buffer::with_size(1_200).unwrap());
+
+        state.feedback(&bwe, &mut vec![packet(0, 1_500, 1_502, 1_200)]);
+        assert_eq!(state.estimated_bitrate, 4_000_000);
+        assert_eq!(state.target_bitrate_on_delay, 4_000_000);
+        assert_eq!(state.budget_offset, -123);
+        assert_eq!(state.buffers.len(), 1);
+        assert_eq!(state.detector.twcc_extended_seqnum, 65_536);
+        assert_eq!(state.detector.usage, NetworkUsage::Normal);
+        assert_eq!(state.detector.num_deltas, 0);
+        assert_eq!(state.detector.last_received_packets.len(), 1);
+        assert_eq!(
+            state.detector.measurement_start,
+            Some(Duration::milliseconds(1_500))
+        );
+        assert!(state.ema.average.is_none());
+    }
+
+    #[test]
+    fn cutoff_rejects_late_feedback_without_corrupting_sequence_wrap() {
+        let (mut state, bwe) = configured();
+        // Continue a stream approaching rollover, rather than starting with
+        // an ambiguous initial 16-bit sequence number.
+        state.detector.twcc_extended_seqnum = 65_533;
+        state.feedback(&bwe, &mut vec![packet(65_534, 1_000, 1_002, 1_200)]);
+        state.feedback(&bwe, &mut vec![packet(0, 1_500, 1_502, 1_200)]);
+        let generation = state.detector.measurement_generation;
+        let rtts = state.detector.rtts.len();
+        state.last_decrease_on_loss = Instant::now() - std::time::Duration::from_millis(300);
+        assert!(!state.feedback(&bwe, &mut vec![packet(65_535, 1_001, 0, 1_200)]));
+        assert_eq!(state.estimated_bitrate, 4_000_000);
+        assert_eq!(state.detector.measurement_generation, generation);
+        assert_eq!(state.detector.twcc_extended_seqnum, 65_536);
+        assert_eq!(state.detector.rtts.len(), rtts);
+
+        state.feedback(&bwe, &mut vec![packet(1, 1_501, 1_503, 1_200)]);
+        assert_eq!(state.detector.twcc_extended_seqnum, 65_537);
+        assert_eq!(state.detector.last_received_packets.len(), 2);
+    }
+
+    #[test]
+    fn only_a_full_250_ms_sender_gap_restarts_timing() {
+        gst::init().unwrap();
+        let mut detector = Detector::new(Estimator::Kalman);
+        assert!(detector.update(&mut vec![packet(1, 1_000, 1_002, 1_200)]));
+        assert!(detector.update(&mut vec![packet(2, 1_249, 1_251, 1_200)]));
+        assert_eq!(detector.measurement_generation, 0);
+        assert!(detector.update(&mut vec![packet(3, 1_499, 1_501, 1_200)]));
+        assert_eq!(detector.measurement_generation, 1);
+        assert_eq!(detector.last_received_packets.len(), 1);
+    }
+
+    #[test]
+    fn current_loss_still_reduces_the_budget_across_an_idle_gap() {
+        let (mut state, bwe) = configured();
+        state.feedback(&bwe, &mut vec![packet(1, 1_000, 1_002, 1_200)]);
+        state.detector.last_loss_update = Some(Instant::now() - std::time::Duration::from_secs(1));
+        state.last_decrease_on_loss = Instant::now() - std::time::Duration::from_millis(300);
+        assert!(state.feedback(&bwe, &mut vec![packet(2, 1_500, 0, 1_200)]));
+        assert_eq!(state.detector.measurement_generation, 1);
+        assert_eq!(state.target_bitrate_on_delay, 4_000_000);
+        assert_eq!(state.estimated_bitrate, 2_000_000);
+    }
+
+    #[test]
+    fn one_feedback_batch_can_straddle_idle_without_dropping_its_loss() {
+        let (mut state, bwe) = configured();
+        state.feedback(&bwe, &mut vec![packet(1, 1_000, 1_002, 1_200)]);
+        state.detector.last_loss_update = Some(Instant::now() - std::time::Duration::from_secs(1));
+        state.last_decrease_on_loss = Instant::now() - std::time::Duration::from_millis(300);
+        assert!(state.feedback(
+            &bwe,
+            &mut vec![packet(2, 1_001, 0, 1_200), packet(3, 1_501, 1_503, 1_200),]
+        ));
+        assert_eq!(state.detector.measurement_generation, 1);
+        assert_eq!(state.detector.last_received_packets.len(), 1);
+        assert_eq!(state.estimated_bitrate, 3_000_000);
+    }
+
+    #[test]
+    fn sparse_loss_free_bursts_keep_the_budget_after_idle() {
+        let (mut state, bwe) = configured();
+        state.feedback(&bwe, &mut vec![packet(1, 1_000, 1_002, 1_200)]);
+        fresh_overuse(&mut state);
+        state.last_delay_observation = state.detector.delay_observation;
+        for i in 0..10 {
+            state.feedback(
+                &bwe,
+                &mut vec![packet(
+                    2 + i,
+                    3_100 + i as i64 * 600,
+                    3_102 + i as i64 * 600,
+                    1_200,
+                )],
+            );
+            assert_eq!(state.estimated_bitrate, 4_000_000);
+        }
+        assert_eq!(state.detector.measurement_generation, 10);
+    }
+    #[test]
+    fn refinement_tail_keeps_proven_rate_without_a_long_initial_pause() {
+        let (mut state, bwe) = configured();
+        state.feedback(&bwe, &mut vec![packet(1, 1_000, 1_002, 1_200)]);
+        received_rate(&mut state, 12_000, 100);
+        fresh_overuse(&mut state);
+        assert!(state.delay_control(&bwe));
+        let proven = state.estimated_bitrate;
+        assert!(proven > state.min_bitrate);
+        // A 500-ms refinement tick is not 500 ms of wire silence. Model the
+        // previous burst consuming 100 ms before the next sparse update.
+        for i in 0..10 {
+            state.feedback(
+                &bwe,
+                &mut vec![packet(
+                    3 + i,
+                    1_400 + i as i64 * 400,
+                    1_402 + i as i64 * 400,
+                    1_200,
+                )],
+            );
+            assert_eq!(state.estimated_bitrate, proven);
+        }
+        assert_eq!(state.detector.measurement_generation, 10);
     }
 }

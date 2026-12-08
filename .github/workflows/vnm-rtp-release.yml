@@ -1,0 +1,177 @@
+name: Varinomics RTP plugin
+
+on:
+  push:
+    branches: [vnm-gcc]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tested component version as a GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vnm-rtp-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.repository == 'imakris/gst-plugins-rs'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      tag: ${{ steps.source.outputs.tag }}
+      rust_toolchain: ${{ steps.source.outputs.rust_toolchain }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release assembly
+        run: python3 -m unittest discover -s ci/varinomics -p 'test_release.py'
+      - name: Retain the exact source
+        id: source
+        run: python3 ci/varinomics/release.py source --output "$RUNNER_TEMP/rtp-source"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: rtp-source
+          path: ${{ runner.temp }}/rtp-source/
+          if-no-files-found: error
+          compression-level: 0
+
+  build:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            target: windows-x86_64
+            rust_target: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            rust_target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: rtp-source
+          path: ${{ runner.temp }}/rtp-source
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: ${{ needs.source.outputs.rust_toolchain }}
+          targets: ${{ matrix.rust_target }}
+          components: rust-docs
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/rtp-work/cargo
+          key: rtp-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'ci/varinomics/component.json') }}-${{ github.sha }}
+          restore-keys: |
+            rtp-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'ci/varinomics/component.json') }}-
+      - name: Install Linux build and runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+      - name: Select the Windows native toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$installation) { throw 'MSVC x64 build tools are unavailable.' }
+          $settings = & cmd /d /s /c "`"$installation/Common7/Tools/VsDevCmd.bat`" -arch=x64 -host_arch=x64 >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC environment initialization failed.' }
+          foreach ($setting in $settings) {
+              if ($setting -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|VSINSTALLDIR|VCINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion)=') {
+                  Add-Content -LiteralPath $env:GITHUB_ENV -Value $setting -Encoding utf8
+              }
+          }
+      - name: Restore the Windows GStreamer SDK
+        if: runner.os == 'Windows'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/gstreamer-sdk
+          key: rtp-gstreamer-msvc-x86_64-${{ hashFiles('ci/varinomics/component.json') }}
+      - name: Prepare the Windows GStreamer SDK
+        if: runner.os == 'Windows'
+        run: python ci/varinomics/release.py windows-sdk --output "$RUNNER_TEMP/gstreamer-sdk"
+      - name: Build, compare against upstream, and package
+        env:
+          COMPONENT_TARGET: ${{ matrix.target }}
+        run: |
+          sdk=()
+          if [[ "$RUNNER_OS" == Windows ]]; then sdk=(--sdk "$RUNNER_TEMP/gstreamer-sdk"); fi
+          python ci/varinomics/release.py build --target "$COMPONENT_TARGET" --work "$RUNNER_TEMP/rtp-work" --source "$RUNNER_TEMP/rtp-source" --output "$RUNNER_TEMP/rtp-binary" "${sdk[@]}"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: rtp-binary-${{ matrix.target }}
+          path: ${{ runner.temp }}/rtp-binary/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Retain focused qualification output
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: rtp-qualification-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/rtp-work/*.csv
+            ${{ runner.temp }}/rtp-work/qualification.json
+          if-no-files-found: ignore
+
+  publish:
+    needs: [source, build]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: rtp-source
+          path: ${{ runner.temp }}/rtp-release
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: rtp-binary-*
+          path: ${{ runner.temp }}/rtp-release
+          merge-multiple: true
+      - name: Verify the complete release and publish it
+        shell: bash
+        run: |
+          python3 ci/varinomics/release.py assemble --output "$RUNNER_TEMP/rtp-release"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'This component version already has a release. Inspect any draft, or increment the component version.' >&2
+            exit 1
+          fi
+          mapfile -t assets < "$RUNNER_TEMP/rtp-release/assets.txt"
+          gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "GStreamer RTP $RELEASE_TAG" --notes-file "$RUNNER_TEMP/rtp-release/release-notes.md"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false

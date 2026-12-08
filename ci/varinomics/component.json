@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "component": "gst-plugin-rtp",
+  "version": "0.15.4-vnm.1",
+  "source_repository": "imakris/gst-plugins-rs",
+  "upstream_repository": "GStreamer/gst-plugins-rs",
+  "upstream_commit": "5d373ca6853603b5ca7a3167098c75847683d0b9",
+  "rust_toolchain": "1.92.0",
+  "windows_sdk": {
+    "version": "1.28.9",
+    "url": "https://gstreamer.freedesktop.org/data/pkg/windows/1.28.9/msvc/gstreamer-1.0-msvc-x86_64-1.28.9.exe",
+    "sha256": "ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076"
+  },
+  "targets": {
+    "windows-x86_64": {
+      "rust_target": "x86_64-pc-windows-msvc",
+      "module": "gstrsrtp.dll",
+      "minimum_runtime": {"gstreamer": "1.28.9"}
+    },
+    "linux-x86_64": {
+      "rust_target": "x86_64-unknown-linux-gnu",
+      "module": "libgstrsrtp.so",
+      "minimum_runtime": {"gstreamer": "1.24", "glibc": "2.39", "cpu": "x86-64-v2"}
+    }
+  }
+}
