@@ -186,6 +186,12 @@ def qualify(target, work, sdk):
     finally:
         run("git", "worktree", "remove", "--force", str(stock_tree))
     manifests = cargo_build(ROOT, spec["rust_target"], environment)
+    # GStreamer scans plugin paths recursively. Cargo also emits a same-named
+    # cdylib under release/deps; expose only the production artifact to discovery.
+    patched = work / "patched" / spec["module"]
+    patched.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(module, patched)
+    module = patched
     run("cargo", "test", "--locked", "--release", "-p", "gst-plugin-rtp", "--lib",
         "--target", spec["rust_target"], "--jobs", "4", "gcc::", env=environment)
     probe = compile_probe(work, environment, sdk)
