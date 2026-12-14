@@ -14,20 +14,19 @@ and distribution GStreamer 1.24 or newer. It is not a musl build.
 ## Congestion control in 0.15.4-vnm.2
 
 When a desktop sends little data, its received bitrate can be far below
-the available bandwidth. The first delay-based cut in a one-second window
-keeps 85% of the current estimate if the sender used less than 85% of it
-and the extra queueing delay fits within the pacer's 30 ms budget. The
-controller estimates sender load over the same packets on the sender clock.
-Recent loss, a binding loss limit, a growing queue beyond that budget or
-continued overuse after another 100 ms of sent traffic retain the usual GCC
-response. Delayed reports for the same short excursion cannot charge it twice.
+the available bandwidth. The controller measures the same packets against
+the sender clock to estimate how much of the budget was used. If the sender
+used less than 85% and extra queueing delay fits within the pacer's 30 ms
+budget, each fresh delay-based cut keeps 85% of the current estimate. Further
+limited cuts require 100 ms of new sender observations. GCC responds normally
+to recent loss, a binding loss limit or queue growth beyond the pacer budget.
 
 After a limited cut, a full 100 ms of new packets within one packet group's
 timing tolerance (5 ms) of the earlier baseline permits 5% recovery steps
-toward the previous estimate. That opportunity ends after one second of
-sender time, a 250 ms sender gap, loss or another cut. Silence alone cannot
-raise the estimate. The independent loss controller and configured bitrate
-limits still apply.
+toward the previous estimate. That opportunity ends one second after the
+first limited cut, on a 250 ms sender gap, loss or an ordinary cut. Silence
+alone cannot raise the estimate. The independent loss controller and
+configured bitrate limits still apply.
 
 ## Build and publish
 
