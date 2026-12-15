@@ -25,7 +25,7 @@ use std::{
     fmt,
     fmt::Debug,
     mem,
-    sync::Mutex,
+    sync::{Condvar, Mutex},
     time::Instant,
 };
 use time::Duration;
@@ -107,10 +107,6 @@ const ROUND_TRIP_TIME_WINDOW_SIZE: usize = 100;
 
 const fn ts2dur(t: gst::ClockTime) -> Duration {
     Duration::nanoseconds(t.nseconds() as i64)
-}
-
-const fn dur2ts(t: Duration) -> gst::ClockTime {
-    gst::ClockTime::from_nseconds(t.whole_nanoseconds() as u64)
 }
 
 #[derive(Debug)]
@@ -892,15 +888,15 @@ struct State {
     estimator: Estimator,
     detector: Detector,
 
-    clock_entry: Option<gst::SingleShotClockId>,
-
     // Implemented like a leaky bucket
     buffers: VecDeque<gst::Buffer>,
-    // Number of bits remaining from previous burst
+    // Signed bit balance at budget_updated. A rate change can settle the
+    // balance but must not move the deadline of an outstanding burst.
     budget_offset: i64,
+    budget_updated: Instant,
+    next_burst: Option<Instant>,
 
     flow_return: Result<gst::FlowSuccess, gst::FlowError>,
-    last_push: Instant,
 }
 
 impl Default for State {
@@ -924,25 +920,37 @@ impl Default for State {
             estimated_bitrate: DEFAULT_ESTIMATED_BITRATE,
             last_control_op: BandwidthEstimationOp::Increase("Initial increase".into()),
             flow_return: Err(gst::FlowError::Flushing),
-            clock_entry: None,
-            last_push: Instant::now(),
             budget_offset: 0,
+            budget_updated: Instant::now(),
+            next_burst: None,
         }
     }
 }
 
 impl State {
-    // 4. sending engine implementing a "leaky bucket"
-    fn create_buffer_list(&mut self, bwe: &super::BandwidthEstimator) -> BufferList {
-        let now = Instant::now();
-        let elapsed = Duration::try_from(now - self.last_push).unwrap();
-        let mut budget = (elapsed.whole_nanoseconds() as i64)
+    fn accrue_budget(&mut self, now: Instant) -> Duration {
+        let elapsed = Duration::try_from(now - self.budget_updated).unwrap();
+        self.budget_offset += (elapsed.whole_nanoseconds() as i64)
             .mul_div_round(
                 self.estimated_bitrate as i64,
                 gst::ClockTime::SECOND.nseconds() as i64,
             )
-            .unwrap()
-            + self.budget_offset;
+            .unwrap();
+        self.budget_updated = now;
+        elapsed
+    }
+
+    fn update_pacing_rate(&mut self, bitrate: Bitrate, now: Instant) {
+        // While idle the sender does not wake to account for elapsed time.
+        // Credit earned before this change belongs to the previous rate.
+        self.accrue_budget(now);
+        self.estimated_bitrate = bitrate;
+    }
+
+    // 4. sending engine implementing a "leaky bucket"
+    fn create_buffer_list(&mut self, bwe: &super::BandwidthEstimator, now: Instant) -> BufferList {
+        let elapsed = self.accrue_budget(now);
+        let mut budget = self.budget_offset;
         let total_budget = budget;
         let mut remaining = self.buffers.iter().map(|b| b.size() as f64).sum::<f64>() * 8.;
         let total_size = remaining;
@@ -977,8 +985,8 @@ impl State {
             human_kbits(total_size)
         );
 
-        self.last_push = now;
         self.budget_offset = if !leaked { budget } else { 0 };
+        self.next_burst = (self.budget_offset <= 0).then(|| now + BURST_TIME.unsigned_abs());
 
         list
     }
@@ -1207,7 +1215,7 @@ impl State {
             human_kbits(self.detector.effective_bitrate()),
         );
 
-        self.estimated_bitrate = target_bitrate;
+        self.update_pacing_rate(target_bitrate, Instant::now());
 
         true
     }
@@ -1323,6 +1331,7 @@ impl State {
 
 pub struct BandwidthEstimator {
     state: Mutex<State>,
+    ready: Condvar,
 
     srcpad: gst::Pad,
     sinkpad: gst::Pad,
@@ -1338,7 +1347,12 @@ impl BandwidthEstimator {
             }
         }
 
-        self.state.lock().unwrap().flow_return = res;
+        if res.is_err() {
+            let mut state = self.state.lock().unwrap();
+            if state.flow_return.is_ok() {
+                state.flow_return = res;
+            }
+        }
 
         res
     }
@@ -1346,10 +1360,6 @@ impl BandwidthEstimator {
     fn start_task(&self, bwe: &super::BandwidthEstimator) -> Result<(), glib::BoolError> {
         let weak_bwe = bwe.downgrade();
         let weak_pad = self.srcpad.downgrade();
-        let clock = gst::SystemClock::obtain();
-
-        bwe.imp().state.lock().unwrap().clock_entry =
-            Some(clock.new_single_shot_id(clock.time() + dur2ts(BURST_TIME)));
 
         self.srcpad.start_task(move || {
             let pause = || {
@@ -1361,37 +1371,30 @@ impl BandwidthEstimator {
                 .upgrade()
                 .expect("bwe destroyed while its srcpad task is still running?");
 
-            let lock_state = || bwe.imp().state.lock().unwrap();
-
-            let clock_entry = match lock_state().clock_entry.take() {
-                Some(id) => id,
-                _ => {
-                    gst::info!(CAT, "Pausing task as our clock entry is not set anymore");
-                    return pause();
-                }
-            };
-
-            if let (Err(err), _) = clock_entry.wait() {
-                match err {
-                    gst::ClockError::Early => (),
-                    _ => {
-                        gst::error!(CAT, "Got error {err:?} on the clock, pausing task");
-
-                        lock_state().flow_return = Err(gst::FlowError::Flushing);
-
+            let list = {
+                let imp = bwe.imp();
+                let mut state = imp.state.lock().unwrap();
+                loop {
+                    if state.flow_return.is_err() {
+                        drop(state);
                         return pause();
                     }
+                    if state.buffers.is_empty() {
+                        state = imp.ready.wait(state).unwrap();
+                        continue;
+                    }
+                    // Keep the original burst spacing after exhausting credit.
+                    // Neither arrivals nor spurious wakes extend the wait.
+                    let now = Instant::now();
+                    if let Some(deadline) = state.next_burst
+                        && deadline > now
+                    {
+                        state = imp.ready.wait_timeout(state, deadline - now).unwrap().0;
+                        continue;
+                    }
+                    break state.create_buffer_list(&bwe, now);
                 }
-            }
-            let list = {
-                let mut state = lock_state();
-                clock
-                    .single_shot_id_reinit(&clock_entry, clock.time() + dur2ts(BURST_TIME))
-                    .unwrap();
-                state.clock_entry = Some(clock_entry);
-                state.create_buffer_list(&bwe)
             };
-
             if !list.is_empty()
                 && let Err(err) = bwe.imp().push_list(list)
             {
@@ -1417,11 +1420,11 @@ impl BandwidthEstimator {
                 self.state.lock().unwrap().flow_return = Ok(gst::FlowSuccess::Ok);
                 self.start_task(bwe)?;
             } else {
-                let mut state = self.state.lock().unwrap();
-                state.flow_return = Err(gst::FlowError::Flushing);
-                drop(state);
-
+                self.state.lock().unwrap().flow_return = Err(gst::FlowError::Flushing);
+                self.ready.notify_one();
                 self.srcpad.stop_task()?;
+                let buffers = mem::take(&mut self.state.lock().unwrap().buffers);
+                drop(buffers);
             }
 
             Ok(())
@@ -1449,9 +1452,14 @@ impl ObjectSubclass for BandwidthEstimator {
                     || Err(gst::FlowError::Error),
                     |this| {
                         let mut state = this.state.lock().unwrap();
+                        let result = state.flow_return?;
+                        let wake = state.buffers.is_empty();
                         state.buffers.push_front(buffer);
-
-                        state.flow_return
+                        drop(state);
+                        if wake {
+                            this.ready.notify_one();
+                        }
+                        Ok(result)
                     },
                 )
             })
@@ -1534,6 +1542,7 @@ impl ObjectSubclass for BandwidthEstimator {
 
         Self {
             state: Default::default(),
+            ready: Condvar::new(),
             srcpad,
             sinkpad,
         }
@@ -1610,7 +1619,7 @@ impl ObjectImpl for BandwidthEstimator {
                 let bitrate = value.get::<u32>().expect("type checked upstream");
                 state.target_bitrate_on_delay = bitrate;
                 state.target_bitrate_on_loss = bitrate;
-                state.estimated_bitrate = bitrate;
+                state.update_pacing_rate(bitrate, Instant::now());
                 state.delay_recovery = None;
             }
             "estimator" => {
@@ -1742,6 +1751,83 @@ mod desktop_idle_tests {
         state.target_bitrate_on_delay = 4_000_000;
         state.target_bitrate_on_loss = 4_000_000;
         (state, bwe)
+    }
+
+    #[test]
+    fn idle_sender_releases_packets_in_order_and_stops() {
+        let (_, bwe) = configured();
+        let mut harness = gst_check::Harness::with_element(&bwe, Some("sink"), Some("src"));
+        harness.play();
+        harness.set_src_caps(gst::Caps::builder("application/x-rtp").build());
+        for size in [1_000, 1_100, 1_200] {
+            harness.push(gst::Buffer::with_size(size).unwrap()).unwrap();
+        }
+        for size in [1_000, 1_100, 1_200] {
+            assert_eq!(harness.pull().unwrap().size(), size);
+        }
+        assert!(harness.push_event(gst::event::FlushStart::new()));
+        assert!(harness.push_event(gst::event::FlushStop::new(true)));
+        let segment = gst::FormattedSegment::<gst::format::Time>::new();
+        assert!(harness.push_event(gst::event::Segment::new(&segment)));
+        harness.push(gst::Buffer::with_size(400).unwrap()).unwrap();
+        assert_eq!(harness.pull().unwrap().size(), 400);
+        bwe.set_state(gst::State::Null).unwrap();
+        let state = bwe.imp().state.lock().unwrap();
+        assert_eq!(state.flow_return, Err(gst::FlowError::Flushing));
+        assert!(state.buffers.is_empty());
+    }
+
+    #[test]
+    fn idle_credit_is_earned_at_the_rate_in_effect() {
+        let (mut state, bwe) = configured();
+        let start = state.budget_updated;
+        state.update_pacing_rate(1_000_000, start);
+        let now = start + Duration::milliseconds(120).unsigned_abs();
+        state.update_pacing_rate(8_000_000, now);
+        assert_eq!(state.budget_offset, 120_000);
+
+        for _ in 0..60 {
+            state
+                .buffers
+                .push_front(gst::Buffer::with_size(1_100).unwrap());
+        }
+        // After the earned credit runs out, leak just enough to retain
+        // at most 30 ms at the new rate (240,000 bits).
+        assert_eq!(state.create_buffer_list(&bwe, now).len(), 33);
+        assert_eq!(state.buffers.len(), 27);
+        assert_eq!(state.budget_offset, 0);
+
+        let later = now + Duration::milliseconds(120).unsigned_abs();
+        state.update_pacing_rate(1_000_000, later);
+        assert_eq!(state.budget_offset, 960_000);
+        assert_eq!(state.create_buffer_list(&bwe, later).len(), 27);
+        assert!(state.next_burst.is_none());
+    }
+
+    #[test]
+    fn rate_change_preserves_debt_and_the_pending_burst_deadline() {
+        let (mut state, bwe) = configured();
+        let now = state.budget_updated + Duration::milliseconds(1).unsigned_abs();
+        for size in [1_000, 1_100, 1_200] {
+            state
+                .buffers
+                .push_front(gst::Buffer::with_size(size).unwrap());
+        }
+        let first = state.create_buffer_list(&bwe, now);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].size(), 1_000);
+        assert_eq!(state.budget_offset, -4_000);
+
+        let deadline = now + BURST_TIME.unsigned_abs();
+        assert_eq!(state.next_burst, Some(deadline));
+        state.update_pacing_rate(2_000_000, now + Duration::microseconds(500).unsigned_abs());
+        assert_eq!(state.budget_offset, -2_000);
+        assert_eq!(state.next_burst, Some(deadline));
+        let second = state.create_buffer_list(&bwe, deadline);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].size(), 1_100);
+        assert_eq!(state.budget_offset, -1_800);
+        assert_eq!(state.buffers.len(), 1);
     }
 
     fn packet(seqnum: u64, departure: i64, arrival: i64, size: usize) -> Packet {

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "component": "gst-plugin-rtp",
-  "version": "0.15.4-vnm.2",
+  "version": "0.15.4-vnm.3",
   "source_repository": "imakris/gst-plugins-rs",
   "upstream_repository": "GStreamer/gst-plugins-rs",
   "upstream_commit": "5d373ca6853603b5ca7a3167098c75847683d0b9",
