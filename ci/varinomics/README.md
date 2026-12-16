@@ -28,6 +28,27 @@ first limited cut, on a 250 ms sender gap, loss or an ordinary cut. Silence
 alone cannot raise the estimate. The independent loss controller and
 configured bitrate limits still apply.
 
+## Full delay cuts in 0.15.4-vnm.4
+
+A queue beyond 30 ms still triggers the full cut on overuse. When a busy
+sender encounters a sharp slowdown, the one-second average can include
+traffic delivered before the change. GCC can lower the target to 85% of
+recent delivery if at least 100 ms of ordered receiver feedback shows
+more than 30 ms of queue growth at both the completed group and its closing
+packet. This requires a sender using at least 85% of its estimate.
+
+After a deep cut during light use or a measured service drop, GCC can
+probe toward the previous estimate in steps of up to 5%. Each step needs
+fresh, loss-free traffic over at least 100 ms on both clocks, at least
+85% utilization on each, normal delay classification and packets within
+5 ms of the earlier minimum delay. After a measured service drop, delivery
+must first exceed that measured rate by at least 5%.
+
+A 250 ms sender gap discards the packet history. The earlier bounds can
+still limit a probe, but only new traffic can earn it. Loss and explicit
+estimator or rate resets cancel the opportunity. The controller cannot
+predict a sudden capacity drop before receiver feedback arrives.
+
 ## Build and publish
 
 Pushes to `vnm-gcc` build and test both targets. Run the **Varinomics RTP plugin**

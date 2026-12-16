@@ -477,8 +477,80 @@ impl Detector {
             })
     }
 
+    // Measure the same recent bytes on both clocks. A service drop can
+    // stretch a short send into a full receive interval. An increase needs
+    // a full interval on both clocks since the previous step.
+    fn recent_delivery(&self, since: Option<Duration>) -> Option<DeliveryInterval> {
+        let last = self.last_received_packets.last_key_value()?.1;
+        if !self.clean_feedback() || self.last_departure != Some(last.departure) {
+            return None;
+        }
+        let mut newer = last;
+        let mut bytes = 0u64;
+        let mut peak = last.arrival - last.departure;
+        let mut baseline = peak;
+        for packet in self.last_received_packets.values().rev() {
+            if since.is_some_and(|start| packet.departure < start)
+                || packet.departure > newer.departure
+                || packet.arrival > newer.arrival
+                || newer.seqnum - packet.seqnum > 1
+                || newer.departure - packet.departure >= DELAY_UPDATE_INTERVAL
+                || newer.arrival - packet.arrival >= DELAY_UPDATE_INTERVAL
+            {
+                return None;
+            }
+            let delay = packet.arrival - packet.departure;
+            baseline = baseline.min(delay);
+            peak = peak.max(delay);
+            let sent = last.departure - packet.departure;
+            let received = last.arrival - packet.arrival;
+            if received >= DELAY_UPDATE_INTERVAL
+                && (since.is_none() || sent >= DELAY_UPDATE_INTERVAL)
+            {
+                // The opening packet precedes the measured service interval.
+                if sent <= BURST_TIME {
+                    return None;
+                }
+                let bits = bytes as f64 * 8.;
+                let growth = self
+                    .last_completed_packet()
+                    .filter(|p| p.departure > packet.departure && p.departure < last.departure)
+                    .map_or(Duration::ZERO, |p| {
+                        (p.arrival - p.departure).min(last.arrival - last.departure) - delay
+                    });
+                return Some(DeliveryInterval {
+                    departure: last.departure,
+                    sent_bps: bits / sent.as_seconds_f64(),
+                    received_bps: bits / received.as_seconds_f64(),
+                    baseline,
+                    peak,
+                    growth,
+                });
+            }
+            bytes += packet.size as u64;
+            newer = packet;
+        }
+        None
+    }
+
+    fn rising_queue_rate(&self, estimate: Bitrate) -> Option<Bitrate> {
+        let interval = self.recent_delivery(None)?;
+        // A single late closing packet cannot establish a capacity drop.
+        if interval.growth <= PACER_WINDOW || interval.sent_bps < BETA * estimate as f64 {
+            return None;
+        }
+        Some(interval.received_bps as Bitrate)
+    }
+
     fn last_completed_packet(&self) -> Option<&Packet> {
         self.prev_group.as_ref()?.packets.last()
+    }
+
+    fn minimum_delay(&self) -> Option<Duration> {
+        self.last_received_packets
+            .values()
+            .map(|p| p.arrival - p.departure)
+            .min()
     }
 
     // Only the sender's rate can distinguish unused budget from a receiver
@@ -502,28 +574,26 @@ impl Detector {
             return None;
         }
 
-        // Even a lightly loaded sender can outrun a slow link. A queue
-        // larger than the pacer's whole budget needs the full cut now.
-        let baseline_delay = self
-            .last_received_packets
-            .values()
-            .map(|p| p.arrival - p.departure)
-            .min()?;
+        let baseline_delay = self.minimum_delay()?;
         // Keep the earlier baseline while the rate window slides forward.
-        // Either a completed group or its closing packet can expose a backlog.
         let baseline_delay =
             previous.map_or(baseline_delay, |p| p.baseline_delay.min(baseline_delay));
-        let completed = self.last_completed_packet().unwrap_or(last);
-        let delay = (last.arrival - last.departure).max(completed.arrival - completed.departure);
-        if delay - baseline_delay > PACER_WINDOW {
-            return None;
-        }
         Some(DelayRecovery {
             started: previous.map_or(last.departure, |p| p.started),
             departure: last.departure,
             ceiling: previous.map_or(estimate, |p| p.ceiling.max(estimate)),
             baseline_delay,
+            service_limit: None,
         })
+    }
+
+    // Either a completed group or its closing packet can expose a backlog.
+    fn deep_queue(&self, baseline: Duration) -> bool {
+        let current = self.last_received_packets.last_key_value().map(|(_, p)| p);
+        [current, self.last_completed_packet()]
+            .into_iter()
+            .flatten()
+            .any(|p| p.arrival - p.departure - baseline > PACER_WINDOW)
     }
 
     fn oldest_packet_in_window_ts(&self) -> Duration {
@@ -846,11 +916,21 @@ impl ExponentialMovingAverage {
     }
 }
 
+struct DeliveryInterval {
+    departure: Duration,
+    sent_bps: f64,
+    received_bps: f64,
+    baseline: Duration,
+    peak: Duration,
+    growth: Duration,
+}
+
 struct DelayRecovery {
     started: Duration,
     departure: Duration,
     ceiling: Bitrate,
     baseline_delay: Duration,
+    service_limit: Option<Bitrate>,
 }
 
 struct State {
@@ -869,6 +949,7 @@ struct State {
     last_decrease_on_delay: Instant,
     last_delay_observation: u64,
     delay_recovery: Option<DelayRecovery>,
+    loaded_probe: Option<DelayRecovery>,
 
     /// Bitrate target based on loss for all video streams.
     target_bitrate_on_loss: Bitrate,
@@ -912,6 +993,7 @@ impl Default for State {
             last_decrease_on_delay: Instant::now(),
             last_delay_observation: 0,
             delay_recovery: None,
+            loaded_probe: None,
             min_bitrate: DEFAULT_MIN_BITRATE,
             max_bitrate: DEFAULT_MAX_BITRATE,
             estimator,
@@ -994,7 +1076,7 @@ impl State {
     fn delay_decrease(&mut self, received: Bitrate) -> Option<Bitrate> {
         let normal = (self.estimated_bitrate as f64 * 0.95).min(BETA * received as f64);
         let limited = BETA * self.estimated_bitrate as f64;
-        let recovery = if normal < limited
+        let window = if normal < limited
             && self.detector.clean_feedback()
             && self.target_bitrate_on_delay <= self.target_bitrate_on_loss
         {
@@ -1007,6 +1089,17 @@ impl State {
             None
         };
 
+        // Even a lightly loaded sender can outrun a slow link. A deep queue
+        // still needs the full cut. Only subsequent fresh load may probe the
+        // lost headroom. A new cut on a fully loaded path retires that bound.
+        let (recovery, mut probe) = match window {
+            Some(mut w) if self.detector.deep_queue(w.baseline_delay) => {
+                w.ceiling = self.estimated_bitrate;
+                w.started = w.departure;
+                (None, Some(w))
+            }
+            _ => (window, None),
+        };
         // Reports can arrive over 100 ms apart but describe less than one
         // new interval of sent traffic. Age the completed observation, not
         // the next packet that closed it. Deep queues bypass this guard.
@@ -1017,9 +1110,51 @@ impl State {
         {
             return None;
         }
+        // A one-second average can include traffic sent before a sharp
+        // change. Lower the ordinary target only for a loaded sender and
+        // sustained growth beyond the pacer window.
+        let service = self
+            .detector
+            .rising_queue_rate(self.estimated_bitrate)
+            .filter(|rate| *rate < received);
+        // Consecutive cuts can still describe the original undrained
+        // backlog. Once we have probed, the next congestion signal retires
+        // that ceiling. A new measured collapse starts at the current rate.
+        if recovery.is_none()
+            && self.detector.clean_feedback()
+            && self.target_bitrate_on_delay <= self.target_bitrate_on_loss
+            && let Some(last) = self.detector.last_departure
+        {
+            if let Some(mut pending) = self.loaded_probe.take()
+                && pending.started == pending.departure
+            {
+                pending.started = last;
+                pending.departure = last;
+                probe = Some(pending);
+            } else if probe.is_none()
+                && service.is_some()
+                && let Some(baseline) = self.detector.minimum_delay()
+            {
+                probe = Some(DelayRecovery {
+                    started: last,
+                    departure: last,
+                    ceiling: self.estimated_bitrate,
+                    baseline_delay: baseline,
+                    service_limit: None,
+                });
+            }
+            // The one-second window may still show sparse traffic when
+            // the newest loaded interval already proves a service drop.
+            if let Some(bound) = probe.as_mut() {
+                bound.service_limit = service.or(bound.service_limit);
+            }
+        }
         self.delay_recovery = recovery;
+        self.loaded_probe = probe;
         let target = if self.delay_recovery.is_some() {
             limited
+        } else if let Some(rate) = service {
+            normal.min(BETA * rate as f64)
         } else {
             normal
         };
@@ -1052,6 +1187,30 @@ impl State {
         None
     }
 
+    fn loaded_probe_rate(&mut self) -> Option<Bitrate> {
+        let probe = self.loaded_probe.as_mut()?;
+        let target = self.target_bitrate_on_delay;
+        let ceiling = probe.ceiling.min(self.target_bitrate_on_loss);
+        if self.detector.usage != NetworkUsage::Normal || target >= ceiling {
+            return None;
+        }
+        let interval = self.detector.recent_delivery(Some(probe.departure))?;
+        probe.baseline_delay = probe.baseline_delay.min(interval.baseline);
+        // A drained queue after a genuine service collapse can still be
+        // at capacity. Wait for actual delivery above that measured limit.
+        if interval.peak - probe.baseline_delay > BURST_TIME
+            || interval.sent_bps.min(interval.received_bps) < BETA * target as f64
+            || probe
+                .service_limit
+                .is_some_and(|rate| interval.received_bps < rate as f64 * LOSS_INCREASE_FACTOR)
+        {
+            return None;
+        }
+        probe.service_limit = None;
+        probe.departure = interval.departure;
+        Some(((target as f64 * LOSS_INCREASE_FACTOR) as Bitrate).min(ceiling))
+    }
+
     fn compute_increased_rate(&mut self, bwe: &super::BandwidthEstimator) -> Option<Bitrate> {
         let now = Instant::now();
         let target_bitrate = self.target_bitrate_on_delay as f64;
@@ -1081,6 +1240,11 @@ impl State {
         if let Some(rate) = self.recovery_rate() {
             self.last_control_op =
                 BandwidthEstimationOp::Increase("Queue drained after a limited cut".into());
+            return Some(rate);
+        }
+        if let Some(rate) = self.loaded_probe_rate() {
+            self.last_control_op =
+                BandwidthEstimationOp::Increase("Fresh demand after a delay cut".into());
             return Some(rate);
         }
         if self.ema.estimate_is_close(effective_bitrate) {
@@ -1260,10 +1424,19 @@ impl State {
             return false;
         }
         if self.detector.measurement_generation != generation {
+            // Restarting the detector already discarded every packet a
+            // loaded probe could use. Retain its bounds across a pause so
+            // an elevated plateau cannot become the new baseline.
             self.delay_recovery = None;
             self.ema = Default::default();
             self.last_control_op = BandwidthEstimationOp::Hold;
             self.last_increase_on_delay = Some(Instant::now());
+        }
+        if self.loaded_probe.as_ref().is_some_and(|probe| {
+            !self.detector.clean_feedback()
+                || self.target_bitrate_on_delay >= self.target_bitrate_on_loss.min(probe.ceiling)
+        }) {
+            self.loaded_probe = None;
         }
         if let Some(recovery) = &self.delay_recovery
             && (!self.detector.clean_feedback()
@@ -1621,11 +1794,13 @@ impl ObjectImpl for BandwidthEstimator {
                 state.target_bitrate_on_loss = bitrate;
                 state.update_pacing_rate(bitrate, Instant::now());
                 state.delay_recovery = None;
+                state.loaded_probe = None;
             }
             "estimator" => {
                 let mut state = self.state.lock().unwrap();
                 state.estimator = value.get().unwrap();
                 state.delay_recovery = None;
+                state.loaded_probe = None;
                 state.detector.estimator = state.estimator;
                 state.detector.estimator_impl = state.estimator.to_impl()
             }
@@ -1903,6 +2078,17 @@ mod desktop_idle_tests {
         peak_ms: i64,
         final_frame: i64,
     ) -> (State, super::super::BandwidthEstimator) {
+        ramp_cut_with_closer(packets, bytes, prior, peak_ms, final_frame, 0)
+    }
+
+    fn ramp_cut_with_closer(
+        packets: i64,
+        bytes: usize,
+        prior: Bitrate,
+        peak_ms: i64,
+        final_frame: i64,
+        closing_delay_ms: i64,
+    ) -> (State, super::super::BandwidthEstimator) {
         let (mut state, bwe) = configured();
         state.estimated_bitrate = prior;
         state.target_bitrate_on_delay = prior;
@@ -1919,9 +2105,185 @@ mod desktop_idle_tests {
         state.detector.last_use_detector_update =
             Instant::now() - std::time::Duration::from_millis(33);
         state.last_decrease_on_delay = Instant::now() - std::time::Duration::from_millis(200);
-        assert!(state.feedback(&bwe, &mut ramp_frame(final_frame, packets, bytes, peak_ms)));
+        let mut closing = ramp_frame(final_frame, packets, bytes, peak_ms);
+        for packet in &mut closing {
+            packet.arrival += Duration::milliseconds(closing_delay_ms);
+        }
+        assert!(state.feedback(&bwe, &mut closing));
         assert_eq!(state.detector.usage, NetworkUsage::Over);
         (state, bwe)
+    }
+
+    #[test]
+    fn falling_service_needs_a_loaded_and_contiguous_receiver_interval() {
+        for case in ["loaded", "one late packet", "missing", "sparse", "loss"] {
+            let (mut state, _) = configured();
+            state.estimated_bitrate = 1_600_000;
+            state.target_bitrate_on_delay = state.estimated_bitrate;
+            let mut packets: Vec<_> = (0..80)
+                .map(|index| {
+                    let departure = 1000 + 5 * index;
+                    let excess = if case == "one late packet" && index < 79 {
+                        0
+                    } else {
+                        (index - 74).max(0) * 15
+                    };
+                    let bytes = if case == "sparse" { 100 } else { 1000 };
+                    packet(index as u64 + 1, departure, departure + 2 + excess, bytes)
+                })
+                .collect();
+            if case == "missing" {
+                packets.remove(76);
+            }
+            if case == "loss" {
+                packets[76].arrival = Duration::ZERO;
+            }
+            assert!(state.detector.update(&mut packets));
+            let bound = state.detector.rising_queue_rate(state.estimated_bitrate);
+            if case == "loaded" {
+                assert_eq!(bound, Some(400_000));
+                let received = state.detector.effective_bitrate();
+                assert!(received > 1_000_000);
+                assert_eq!(state.delay_decrease(received), Some(340_000));
+            } else {
+                assert!(bound.is_none(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_recent_service_drop_binds_even_after_a_quiet_send_window() {
+        for earlier_bytes in [500, 1000] {
+            let (mut state, bwe) = configured();
+            state.estimated_bitrate = 1_600_000;
+            state.target_bitrate_on_delay = state.estimated_bitrate;
+            let mut packets: Vec<_> = (0..80)
+                .map(|index| {
+                    let departure = 1000 + 5 * index;
+                    let excess = (index - 74).max(0) * 15;
+                    let bytes = if index < 75 { earlier_bytes } else { 1000 };
+                    packet(index as u64 + 1, departure, departure + 2 + excess, bytes)
+                })
+                .collect();
+            assert!(state.detector.update(&mut packets));
+            let received = state.detector.effective_bitrate();
+            assert_eq!(
+                state
+                    .detector
+                    .underused_window(state.estimated_bitrate, received, None)
+                    .is_some(),
+                earlier_bytes == 500
+            );
+            assert_eq!(state.delay_decrease(received), Some(340_000));
+            state.set_bitrate(&bwe, 340_000, ControllerType::Delay);
+
+            // Resume after idle. The sender fills its target and the queue
+            // drains, but the first interval still delivers only 400 kb/s.
+            for (start, bytes, next) in [(0, 250, None), (25, 300, Some(357_000))] {
+                let mut fresh: Vec<_> = (start..start + 25)
+                    .map(|index| {
+                        let departure = 2000 + 5 * index;
+                        packet(index as u64 + 81, departure, departure + 2, bytes)
+                    })
+                    .collect();
+                state.last_increase_on_delay = Some(Instant::now());
+                state.feedback(&bwe, &mut fresh);
+                assert_eq!(state.loaded_probe_rate(), next);
+                assert!(state.loaded_probe_rate().is_none());
+            }
+            // A new loaded cut retires the spent ceiling.
+            let received = state.detector.effective_bitrate();
+            assert!(state.delay_decrease(received).is_some());
+            assert!(state.loaded_probe.is_none());
+        }
+    }
+
+    #[test]
+    fn retired_feedback_and_explicit_resets_cannot_spend_a_probe() {
+        let (mut state, bwe) = ramp_cut_with_closer(2, 800, 3_000_000, 33, 75, 22);
+        let cut = state.estimated_bitrate;
+        let mut current = ramp_frame(90, 2, 750, 0);
+        state.feedback(&bwe, &mut current);
+        let observation = state.detector.delay_observation;
+        state.last_increase_on_delay = Some(Instant::now() - std::time::Duration::from_millis(200));
+        assert!(!state.feedback(&bwe, &mut current));
+        assert!(!state.feedback(&bwe, &mut ramp_frame(76, 2, 750, 0)));
+        assert_eq!(state.detector.delay_observation, observation);
+        assert_eq!(state.estimated_bitrate, cut);
+        assert!(state.loaded_probe.is_some());
+        *bwe.imp().state.lock().unwrap() = state;
+        bwe.set_property("estimated-bitrate", 1_000_000u32);
+        assert!(bwe.imp().state.lock().unwrap().loaded_probe.is_none());
+        let (state, _) = ramp_cut_with_closer(2, 800, 3_000_000, 33, 75, 22);
+        *bwe.imp().state.lock().unwrap() = state;
+        bwe.set_property("estimator", Estimator::Kalman);
+        assert!(bwe.imp().state.lock().unwrap().loaded_probe.is_none());
+    }
+
+    #[test]
+    fn full_cut_needs_fresh_load_and_a_drained_queue_before_probing() {
+        for first in [76, 90] {
+            for (bytes, plateau, probe) in
+                [(750, false, true), (200, false, false), (750, true, false)]
+            {
+                let (mut state, bwe) = ramp_cut_with_closer(2, 800, 3_000_000, 33, 75, 22);
+                let cut = state.estimated_bitrate;
+                let received = state.detector.effective_bitrate();
+                assert_eq!(cut, (BETA * received as f64) as Bitrate);
+                assert!(state.delay_recovery.is_none());
+                for step in 0..=4 {
+                    let mut packets = ramp_frame(first + step, 2, bytes, 0);
+                    let delay = if plateau {
+                        22
+                    } else {
+                        [3, 1, 0, 0, 0][step as usize]
+                    };
+                    for packet in &mut packets {
+                        packet.arrival += Duration::milliseconds(delay);
+                    }
+                    let age = if step == 4 { 132 } else { 0 };
+                    state.last_increase_on_delay =
+                        Some(Instant::now() - std::time::Duration::from_millis(age));
+                    state.feedback(&bwe, &mut packets);
+                    if step < 4 {
+                        assert_eq!(state.estimated_bitrate, cut);
+                    }
+                }
+                let raised = (cut as f64 * LOSS_INCREASE_FACTOR) as Bitrate;
+                assert_eq!(state.estimated_bitrate == raised, probe);
+                assert!(!state.delay_control(&bwe));
+                assert!(state.loaded_probe_rate().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn loss_cancels_the_loaded_probe_after_a_full_cut() {
+        let (mut state, bwe) = ramp_cut_with_closer(2, 800, 3_000_000, 33, 75, 22);
+        assert!(state.loaded_probe.is_some());
+        let mut packets = ramp_frame(76, 2, 750, 0);
+        packets[0].arrival = Duration::ZERO;
+        state.feedback(&bwe, &mut packets);
+        assert!(state.loaded_probe.is_none());
+    }
+
+    #[test]
+    fn a_late_report_cannot_reuse_packets_for_another_probe() {
+        let (mut state, bwe) = ramp_cut_with_closer(2, 800, 3_000_000, 33, 75, 22);
+        for frame in 90..=94 {
+            state.last_increase_on_delay = Some(Instant::now());
+            state.feedback(&bwe, &mut ramp_frame(frame, 2, 750, 0));
+        }
+        let raised = state.loaded_probe_rate().unwrap();
+        assert!(raised > state.estimated_bitrate);
+        for frame in 95..=97 {
+            state.last_increase_on_delay = Some(Instant::now());
+            state.feedback(&bwe, &mut ramp_frame(frame, 2, 750, 0));
+            assert!(state.loaded_probe_rate().is_none());
+        }
+        state.last_increase_on_delay = Some(Instant::now());
+        state.feedback(&bwe, &mut ramp_frame(98, 2, 750, 0));
+        assert_eq!(state.loaded_probe_rate(), Some(raised));
     }
 
     #[test]
