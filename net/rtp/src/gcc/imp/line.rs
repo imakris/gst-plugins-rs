@@ -11,11 +11,18 @@
 //! and a carrier that hands over everything at once each hide the line in one of them. The
 //! measured variation of the transit is added, so the result is a lower bound.
 //!
+//! A line may let a burst through faster than it carries traffic for long. So one report
+//! raises the value only a step above what arrived in the newest round trip. When two cuts
+//! in a row have found the same, that is what the line carries, and bursts prove no more.
+//!
+//! The packets of one picture queue behind each other on every line. Whether a queue grows
+//! shows from picture to picture, in the first packet of each.
+//!
 //! Time comes from the caller and is that of the reports' departures.
 
 use super::{
-    BETA, DELAY_UPDATE_INTERVAL, Detector, Estimator, LOSS_DECREASE_THRESHOLD,
-    LOSS_UPDATE_INTERVAL, NetworkUsage, PACKETS_RECEIVED_WINDOW, Packet,
+    BETA, Detector, Estimator, LOSS_DECREASE_THRESHOLD, LOSS_UPDATE_INTERVAL, NetworkUsage,
+    PACKETS_RECEIVED_WINDOW, Packet,
 };
 use std::collections::VecDeque;
 use time::Duration;
@@ -36,6 +43,12 @@ const FIRST_WAIT: Duration = Duration::seconds(1);
 /// draft-ietf-rmcat-gcc-02, 5.5: the climb in a second, and its bound over what arrived.
 const CLIMB: f64 = 1.08;
 const ABOVE_ARRIVED: f64 = 1.5;
+
+/// draft-ietf-ccwg-bbr, 5.3.3: how far above what arrives a line is tried.
+const STEP: f64 = 1.25;
+
+/// Linux, net/ipv4/tcp_bbr.c, bbr_lt_bw_ratio: two measurements this close are the same.
+const SAME: f64 = 1. / 8.;
 
 /// RFC 5348, 4.3: the lowest value is one packet in 64 s.
 const LOWEST: f64 = 1_200. * 8. / 64.;
@@ -72,6 +85,8 @@ pub(super) struct Line {
     pictures: VecDeque<Picture>,
     /// Reported packets, lost ones too, the newest last.
     recent: VecDeque<Packet>,
+    /// When the newest picture began of which something was reported.
+    newest_begun: Duration,
 
     /// When a transit was reported, and its length; the first one is the shortest.
     transits: VecDeque<(Duration, Duration)>,
@@ -91,6 +106,9 @@ pub(super) struct Line {
     reported_at: Option<Duration>,
     /// Only traffic that left after the last cut can justify the next one.
     cut_after: Option<Duration>,
+    /// What a busy line let through at the last cut, and what two cuts in a row have found.
+    let_through: Option<f64>,
+    carries: Option<f64>,
     lost: usize,
     counted: usize,
     loss_judged: Option<Duration>,
@@ -105,6 +123,7 @@ impl Line {
             begun: None,
             pictures: VecDeque::new(),
             recent: VecDeque::new(),
+            newest_begun: Duration::ZERO,
             transits: VecDeque::new(),
             last_transit: None,
             variation: Duration::ZERO,
@@ -115,6 +134,8 @@ impl Line {
             waiting: None,
             reported_at: None,
             cut_after: None,
+            let_through: None,
+            carries: None,
             lost: 0,
             counted: 0,
             loss_judged: None,
@@ -236,8 +257,8 @@ impl Line {
             self.transits.clear();
             self.last_transit = None;
         }
-        let observed = self.detector.update(now, packets);
-        let proof = self.absorb(now, packets);
+        let (proof, firsts) = self.absorb(now, packets);
+        let observed = self.detector.update(now, &firsts);
 
         let on_its_way = self
             .pictures
@@ -250,11 +271,19 @@ impl Line {
                 (self.admitted, self.ended) = (FRONT, false);
                 self.wait = FIRST_WAIT;
                 self.reason = "opened";
-                self.rate = proof;
+                let arrived: usize = packets
+                    .iter()
+                    .filter(|packet| packet.arrived().is_some())
+                    .map(|packet| packet.size)
+                    .sum();
+                let most = STEP * arrived as f64 * 8. / sample.max(ARRIVAL_UNIT).as_seconds_f64();
+                self.rate = proof.map(|proof| proof.min(most));
             }
             Some(rate) => {
-                let judged = self.judge(now, newest, elapsed, rate, observed, proof);
-                self.rate = Some(judged.max(LOWEST));
+                let judged = self.judge(now, elapsed, rate, observed, proof).max(LOWEST);
+                // It climbed past what the cuts had found, so the line has changed.
+                self.carries = self.carries.filter(|carries| judged <= carries * (1. + SAME));
+                self.rate = Some(judged);
             }
         }
         self.rate != before
@@ -263,7 +292,6 @@ impl Line {
     fn judge(
         &mut self,
         now: Duration,
-        newest: Duration,
         elapsed: Duration,
         rate: f64,
         observed: bool,
@@ -277,6 +305,11 @@ impl Line {
             let loss = self.lost as f64 / self.counted as f64;
             (self.lost, self.counted, self.loss_judged) = (0, 0, Some(now));
             if loss > LOSS_DECREASE_THRESHOLD {
+                if let Some(interval) = self.interval(None, Duration::ZERO)
+                    && interval.sent >= BETA * rate
+                {
+                    self.found(interval.arrived);
+                }
                 self.reason = "loss";
                 return rate * (1. - 0.5 * loss);
             }
@@ -286,12 +319,13 @@ impl Line {
             if !observed {
                 return rate;
             }
-            let Some(interval) = self.interval(self.cut_after) else {
+            let Some(interval) = self.interval(self.cut_after, Duration::ZERO) else {
                 return rate;
             };
-            self.cut_after = Some(newest);
+            self.cut_after = Some(now);
             // Only a busy line shows with what arrives how much it carries.
             return if interval.sent >= BETA * rate {
+                self.found(interval.arrived);
                 self.reason = "queue on a busy line";
                 rate.min(BETA * interval.arrived)
             } else {
@@ -300,18 +334,22 @@ impl Line {
             };
         }
 
-        if let Some(proof) = proof
-            && proof > rate
-        {
-            self.reason = "proof";
-            return proof;
+        let Some(interval) = self
+            .round_trip
+            .and_then(|round_trip| self.interval(None, round_trip))
+        else {
+            return rate;
+        };
+        if let Some(proof) = proof {
+            let most = (STEP * interval.arrived).min(self.carries.unwrap_or(f64::INFINITY));
+            if proof.min(most) > rate {
+                self.reason = "proof";
+                return proof.min(most);
+            }
         }
 
         // Without proof the value climbs only while it is really being used.
-        if self.detector.usage == NetworkUsage::Normal
-            && let Some(interval) = self.interval(None)
-            && interval.sent >= BETA * rate
-        {
+        if self.detector.usage == NetworkUsage::Normal && interval.sent >= BETA * rate {
             self.reason = "climb";
             let climbed = rate * CLIMB.powf(elapsed.as_seconds_f64().min(1.));
             return climbed.min(ABOVE_ARRIVED * interval.arrived).max(rate);
@@ -319,9 +357,19 @@ impl Line {
         rate
     }
 
-    /// Takes the packets of a report over. Returns the most that one of its pictures proves.
-    fn absorb(&mut self, now: Duration, packets: &[Packet]) -> Option<f64> {
+    /// A busy line let this through when the value was cut.
+    fn found(&mut self, arrived: f64) {
+        let last = self.let_through.replace(arrived);
+        self.carries = last
+            .filter(|last| (arrived - last).abs() <= SAME * last)
+            .map(|last| (arrived + last) / 2.);
+    }
+
+    /// Takes the packets of a report over. Returns the most that one of its pictures proves,
+    /// and the first packet of each picture that arrived.
+    fn absorb(&mut self, now: Duration, packets: &[Packet]) -> (Option<f64>, Vec<Packet>) {
         let mut touched = Vec::new();
+        let mut firsts = Vec::new();
         for &packet in packets {
             self.counted += 1;
             self.lost += usize::from(packet.arrived().is_none());
@@ -340,13 +388,15 @@ impl Line {
                     self.transits.pop_back();
                 }
                 self.transits.push_back((now, transit));
-                // RFC 3550, 6.4.1, from picture to picture: within one the packets queue
-                // behind each other. After a long pause the clocks have drifted apart.
-                if self.pictures[index].reported.is_empty()
-                    && let Some((at, last)) = self.last_transit.replace((now, transit))
-                    && now - at < TRANSIT_WINDOW
-                {
-                    self.variation += ((transit - last).abs() - self.variation) / 16_i32;
+                let reported = &self.pictures[index].reported;
+                if reported.iter().all(|packet| packet.arrived().is_none()) {
+                    firsts.push(packet);
+                    // RFC 3550, 6.4.1. After a long pause the clocks have drifted apart.
+                    if let Some((at, last)) = self.last_transit.replace((now, transit))
+                        && now - at < TRANSIT_WINDOW
+                    {
+                        self.variation += ((transit - last).abs() - self.variation) / 16_i32;
+                    }
                 }
             }
             self.pictures[index].reported.push(packet);
@@ -368,18 +418,20 @@ impl Line {
             .reduce(f64::max);
         // Reports come in order, so nothing more is said about earlier pictures.
         if let Some(&index) = touched.last() {
+            self.newest_begun = self.pictures[index].begun;
             self.pictures.drain(..index);
         }
         if self.pictures.len() > 1 && self.pictures[0].reported.len() >= self.pictures[0].packets {
             self.pictures.pop_front();
         }
-        proof
+        (proof, firsts)
     }
 
+    /// Each of the two is a lower bound, so the larger one counts.
     fn proof(&self, packets: &[Packet]) -> Option<f64> {
-        let front = self.carried(&packets[..packets.len().min(FRONT)])?;
-        let whole = self.carried(packets)?;
-        Some(front.min(ABOVE_ARRIVED * whole))
+        let front = self.carried(&packets[..packets.len().min(FRONT)]);
+        let whole = self.carried(packets);
+        front.into_iter().chain(whole).reduce(f64::max)
     }
 
     /// Bits a second that these packets of one picture proved.
@@ -406,8 +458,8 @@ impl Line {
         Some(bytes as f64 * 8. / time.as_seconds_f64())
     }
 
-    /// The newest traffic that takes a full interval on both clocks.
-    fn interval(&self, after: Option<Duration>) -> Option<Interval> {
+    /// The newest traffic back to an earlier picture, at least so long on both clocks.
+    fn interval(&self, after: Option<Duration>, least: Duration) -> Option<Interval> {
         let mut newest: Option<(Duration, Duration)> = None;
         let (mut sent, mut arrived) = (0, 0);
         for packet in self.recent.iter().rev() {
@@ -419,7 +471,10 @@ impl Line {
                     *newest.get_or_insert((packet.departure, arrival));
                 let departures = last_departure - packet.departure;
                 let arrivals = last_arrival - arrival;
-                if departures >= DELAY_UPDATE_INTERVAL && arrivals >= DELAY_UPDATE_INTERVAL {
+                if packet.departure < self.newest_begun
+                    && departures >= least
+                    && arrivals >= least.max(ARRIVAL_UNIT)
+                {
                     return Some(Interval {
                         sent: sent as f64 * 8. / departures.as_seconds_f64(),
                         arrived: arrived as f64 * 8. / arrivals.as_seconds_f64(),

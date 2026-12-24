@@ -81,9 +81,6 @@ const MAX_THRESHOLD: Duration = Duration::milliseconds(600);
 const LOSS_UPDATE_INTERVAL: Duration = Duration::milliseconds(200);
 const LOSS_DECREASE_THRESHOLD: f64 = 0.1;
 
-// The traffic of this time on both clocks shows how busy the line is
-const DELAY_UPDATE_INTERVAL: Duration = Duration::milliseconds(100);
-
 // Active desktop capture has a minimum 15-fps tier; quiet refinement is spaced
 // at 500 ms. Its preceding burst consumes part of that interval, so use 250 ms
 // of actual sender silence to separate sparse bursts from active timing. The

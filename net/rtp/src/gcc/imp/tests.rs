@@ -12,7 +12,7 @@ fn ms(value: i64) -> Duration {
 }
 
 fn packet(size: usize, ends: bool) -> gst::Buffer {
-    let mut bytes = vec![0; size];
+    let mut bytes = vec![0; size.max(2)];
     bytes[1] = if ends { 0x80 } else { 0 };
     gst::Buffer::from_slice(bytes)
 }
@@ -212,6 +212,12 @@ impl Run {
         }
     }
 
+    /// How often the value fell since then.
+    fn falls(&self, begin: Duration) -> usize {
+        let values: Vec<_> = self.since(begin).collect();
+        values.windows(2).filter(|pair| pair[1] < pair[0]).count()
+    }
+
     fn since(&self, begin: Duration) -> impl Iterator<Item = f64> {
         self.values
             .iter()
@@ -371,6 +377,8 @@ fn a_busy_line_that_becomes_slower_is_followed_at_once() {
 fn a_missing_report_halves_the_value_and_silence_alone_does_not() {
     let mut run = Run::with_value(Wire::new(10e6), 8e6);
     run.pictures_for(ms(1000), PICTURE, full);
+    // The last report is on its way.
+    run.until(run.now + ms(200));
     let before = run.value();
     run.until(run.now + ms(60_000));
     assert_eq!(run.value(), before);
@@ -406,12 +414,12 @@ fn ten_percent_loss_lowers_the_value() {
     let mut run = Run::with_value(Wire::new(100e6), 8e6);
     run.wire.lost = |packet| packet % 5 == 0;
     run.pictures_for(ms(400), PICTURE, |_| 2 * PACKET);
-    assert!(run.since(ms(1000)).any(|value| value < 8e6));
+    assert!(run.falls(ms(1000)) > 0);
     let mut run = Run::with_value(Wire::new(100e6), 8e6);
     run.wire.lost = |packet| packet % 50 == 0;
     run.pictures_for(ms(5000), PICTURE, |_| 2 * PACKET);
     run.pictures_for(ms(60_000), ms(200), |_| 2 * PACKET);
-    assert!(run.since(ms(1000)).all(|value| value >= 8e6));
+    assert_eq!(run.falls(ms(1000)), 0);
 }
 
 #[test]
