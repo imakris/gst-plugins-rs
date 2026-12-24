@@ -147,6 +147,8 @@ pub(super) struct Line {
     waiting: Option<Duration>,
 
     reported_at: Option<Duration>,
+    /// After a cut nothing leaves before the line has taken the queue that stands on it.
+    busy_until: Duration,
     /// Only traffic that left after the last cut can justify the next one.
     cut_after: Option<Duration>,
     sustained: Sustained,
@@ -174,6 +176,7 @@ impl Line {
             wait: FIRST_WAIT,
             waiting: None,
             reported_at: None,
+            busy_until: Duration::ZERO,
             cut_after: None,
             sustained: Sustained::default(),
             lost: 0,
@@ -200,6 +203,10 @@ impl Line {
     /// Whether one more packet may leave without a report.
     pub(super) fn admits(&self) -> bool {
         !self.asking || self.admitted > 0 || !self.ended
+    }
+
+    pub(super) fn busy_until(&self) -> Duration {
+        self.busy_until
     }
 
     /// How long the next packet has to wait for one of these bytes. None while asking: the
@@ -336,10 +343,29 @@ impl Line {
             Some(rate) => {
                 let judged = self.judge(now, elapsed, rate, observed, proof);
                 self.rate = Some(judged.max(LOWEST));
+                if self.cut_after == Some(now) {
+                    self.busy_until = now + self.queued(sample);
+                }
             }
         }
         (self.asking, self.admitted, self.ended) = (self.rate.is_none(), FRONT, false);
         self.rate != before
+    }
+
+    /// How long the line needs, at the new value, for what is on its way and has not been
+    /// reported, beyond what a round trip without a queue holds.
+    fn queued(&self, round_trip: Duration) -> Duration {
+        let on_its_way: usize = self
+            .pictures
+            .iter()
+            .map(|picture| {
+                let reported: usize = picture.reported.iter().map(|packet| packet.size).sum();
+                picture.bytes - reported
+            })
+            .sum();
+        let queue = self.transits.back().map_or(Duration::ZERO, |last| last.1 - self.transits[0].1);
+        let time = self.time_for(on_its_way).unwrap_or(Duration::ZERO);
+        (time + queue - round_trip).max(Duration::ZERO)
     }
 
     fn judge(

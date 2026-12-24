@@ -582,10 +582,9 @@ impl State {
         if !self.line.admits() {
             return None;
         }
-        if self.paced_by_transport || self.packets_of_picture < line::FRONT {
-            return Some(now);
-        }
-        Some(self.free_at.unwrap_or(now))
+        let paced = !self.paced_by_transport && self.packets_of_picture >= line::FRONT;
+        let free_at = self.free_at.filter(|_| paced).unwrap_or(now);
+        Some(free_at.max(self.line.busy_until()))
     }
 
     /// When something is due although nothing comes in.

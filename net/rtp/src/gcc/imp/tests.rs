@@ -390,7 +390,8 @@ fn a_busy_line_that_becomes_slower_is_followed_at_once() {
     run.wire.rate = 2e6;
     run.pictures_for(ms(1500), PICTURE, full);
     assert!((1.2e6..=2.1e6).contains(&run.value()), "{}", run.value());
-    run.pictures_for(ms(2000), PICTURE, full);
+    // Nothing leaves before the queue is gone, so what leaves then does not wait.
+    run.until(run.now.max(run.state.line.busy_until()));
     run.longest_way = Duration::ZERO;
     run.pictures_for(ms(3000), PICTURE, full);
     assert!(run.longest_way < ms(150), "{}{}", run.longest_way, run.history(begin));
@@ -483,15 +484,14 @@ fn a_picture_after_an_outage_leaves_to_its_end_and_the_value_comes_back() {
     run.wire.silent = true;
     run.pictures_for(ms(3000), PICTURE, full);
     run.wire.silent = false;
-    let (begin, left) = (run.now, run.left.len());
-    run.pictures_for(ms(1000), PICTURE, |_| 12 * PACKET);
+    // The wait has become as long as the outage was at most.
+    let left = run.left.len();
+    run.pictures_for(ms(3000), PICTURE, |_| 12 * PACKET);
     let whole = run.left[left..]
         .chunk_by(|one, other| one.1 == other.1)
         .find(|picture| picture.len() == 12)
         .unwrap();
     assert_eq!(whole[0].0, whole[11].0);
-    // The wait has become as long as the outage was at most.
-    run.until(begin + ms(3000));
     run.pictures_for(ms(3000), PICTURE, full);
     assert!(run.value() > 1.9e6, "{}", run.value());
 }
