@@ -92,8 +92,8 @@ struct Run {
     reports: VecDeque<(Duration, Vec<Packet>)>,
     /// When each packet left, and of which picture it is.
     left: Vec<(Duration, u32)>,
-    /// Each value and when it began.
-    values: Vec<(Duration, f64)>,
+    /// Each value, when it began and why.
+    values: Vec<(Duration, f64, &'static str)>,
     longest_way: Duration,
 }
 
@@ -141,8 +141,8 @@ impl Run {
 
     fn note(&mut self) {
         let value = self.value();
-        if self.values.last().is_none_or(|(_, last)| *last != value) {
-            self.values.push((self.now, value));
+        if self.values.last().is_none_or(|(_, last, _)| *last != value) {
+            self.values.push((self.now, value, self.state.line.reason));
         }
     }
 
@@ -229,8 +229,19 @@ impl Run {
     fn since(&self, begin: Duration) -> impl Iterator<Item = f64> {
         self.values
             .iter()
-            .filter(move |(at, _)| *at >= begin)
-            .map(|(_, value)| *value)
+            .filter(move |(at, ..)| *at >= begin)
+            .map(|(_, value, _)| *value)
+    }
+
+    /// For the message of a test that fails.
+    fn history(&self, begin: Duration) -> String {
+        self.values
+            .iter()
+            .filter(|(at, ..)| *at >= begin)
+            .map(|(at, value, reason)| {
+                format!("\n{:6} ms {:9.0} {reason}", (*at - begin).whole_milliseconds(), value)
+            })
+            .collect()
     }
 }
 
@@ -360,7 +371,7 @@ fn a_hold_up_costs_at_most_fifteen_percent_for_each_interval() {
     run.wire.held = (begin, begin + ms(120));
     run.pictures_for(ms(1000), PICTURE, |_| 2 * PACKET);
     let mut last = (begin - ms(100), before);
-    for (at, value) in run.values.iter().filter(|(at, _)| *at >= begin) {
+    for (at, value, _) in run.values.iter().filter(|(at, ..)| *at >= begin) {
         if *value < last.1 {
             assert!(*value >= 0.84 * last.1, "{} to {value}", last.1);
             assert!(*at - last.0 >= ms(99));
@@ -375,13 +386,14 @@ fn a_hold_up_costs_at_most_fifteen_percent_for_each_interval() {
 fn a_busy_line_that_becomes_slower_is_followed_at_once() {
     let mut run = Run::with_value(Wire::new(10e6), 8e6);
     run.pictures_for(ms(2000), PICTURE, full);
+    let begin = run.now;
     run.wire.rate = 2e6;
     run.pictures_for(ms(1500), PICTURE, full);
     assert!((1.2e6..=2.1e6).contains(&run.value()), "{}", run.value());
     run.pictures_for(ms(2000), PICTURE, full);
     run.longest_way = Duration::ZERO;
     run.pictures_for(ms(3000), PICTURE, full);
-    assert!(run.longest_way < ms(150), "{}", run.longest_way);
+    assert!(run.longest_way < ms(150), "{}{}", run.longest_way, run.history(begin));
     assert!((1.4e6..=2.1e6).contains(&run.value()), "{}", run.value());
 }
 
