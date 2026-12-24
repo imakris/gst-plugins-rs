@@ -72,34 +72,44 @@ struct Interval {
     arrived: f64,
 }
 
+/// What two cuts in a row have found.
+struct Found {
+    rate: f64,
+    /// The largest burst above it that ended in a queue.
+    burst: f64,
+}
+
 /// What a line carries for long, although it may let bursts through faster.
 #[derive(Default)]
 struct Sustained {
     /// Bits a second that a busy line let through at the last cut.
     last: Option<f64>,
-    /// What two cuts in a row have found.
-    rate: Option<f64>,
+    found: Option<Found>,
     /// Bytes that have passed above it, now and at most since the last cut.
     above: f64,
     highest: f64,
-    /// The largest burst that ended in a queue.
-    burst: f64,
     last_arrival: Option<Duration>,
 }
 
 impl Sustained {
+    /// A cut that measures something else ends what was found.
     fn cut(&mut self, arrived: f64) {
-        let last = self.last.replace(arrived);
-        self.rate = last
+        let before = self.found.take().map_or(0., |found| found.burst);
+        self.found = self
+            .last
+            .replace(arrived)
             .filter(|last| (arrived - last).abs() <= SAME * last)
-            .map(|last| (arrived + last) / 2.);
-        self.burst = self.burst.max(self.highest);
+            .map(|last| Found {
+                rate: (arrived + last) / 2.,
+                burst: before.max(self.highest),
+            });
         (self.above, self.highest) = (0., 0.);
     }
 
     fn arrived(&mut self, arrival: Duration, bytes: usize) {
         let before = self.last_arrival.replace(arrival);
-        if let Some((rate, before)) = self.rate.or(self.last).zip(before) {
+        let rate = self.found.as_ref().map(|found| found.rate).or(self.last);
+        if let Some((rate, before)) = rate.zip(before) {
             let sustained = rate / 8. * (arrival - before).as_seconds_f64();
             self.above = (self.above + bytes as f64 - sustained).max(0.);
             self.highest = self.highest.max(self.above);
@@ -108,9 +118,12 @@ impl Sustained {
 
     /// After each report. A larger burst than any before means that the line has changed.
     fn check(&mut self) {
-        if self.rate.is_some() && self.above > self.burst {
-            (self.rate, self.burst) = (None, 0.);
-        }
+        self.found = self.found.take().filter(|found| self.above <= found.burst);
+    }
+
+    /// The most to which a proof may lead.
+    fn most(&self) -> f64 {
+        self.found.as_ref().map_or(f64::INFINITY, |found| found.rate)
     }
 }
 
@@ -343,9 +356,12 @@ impl Line {
             Some(rate) => {
                 let judged = self.judge(now, elapsed, rate, observed, proof);
                 self.rate = Some(judged.max(LOWEST));
-                if self.cut_after == Some(now) {
+                let cut = self.cut_after == Some(now);
+                if cut || now < self.busy_until {
+                    let until = now + self.queued(sample);
+                    // Later reports can only show that the queue goes sooner.
+                    self.busy_until = if cut { until } else { until.min(self.busy_until) };
                     // An interval with this pause in it would not show a busy line.
-                    self.busy_until = now + self.queued(sample);
                     self.cut_after = Some(self.busy_until);
                 }
             }
@@ -422,7 +438,7 @@ impl Line {
             return rate;
         };
         if let Some(proof) = proof {
-            let most = (STEP * interval.arrived).min(self.sustained.rate.unwrap_or(f64::INFINITY));
+            let most = (STEP * interval.arrived).min(self.sustained.most());
             if proof.min(most) > rate {
                 self.reason = "proof";
                 return proof.min(most);

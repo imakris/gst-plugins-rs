@@ -17,27 +17,35 @@ GCC derives its value from continuous traffic. A desktop sends little or nothing
 for seconds and then a large picture, so the value here is measured on the
 packets of each picture (`net/rtp/src/gcc/imp/line.rs`).
 
-- **Proof.** The first ten packets of a picture leave without a gap. What they
-  carried is their bytes after the first packet divided by the longest of three
-  times: first to last departure, first to last arrival, and first departure to
-  last arrival without the shortest transit of the last 10 s. The variation of
-  the transit is added to the time. A report raises the value to that figure at
-  once, to at most 1.5 times what the whole picture carried. A picture that
-  proves less changes nothing.
+- **Proof.** The first ten packets of a picture leave without a gap. What a group
+  of packets carried is its bytes after the first packet divided by the longest of
+  three times: first to last departure, first to last arrival, and first departure
+  to last arrival without the shortest transit of the last 10 s. The variation of
+  the transit is added to the time. A report raises the value to what the first ten
+  packets or the whole picture carried, whichever is more, but to at most 1.25 times
+  what arrived in the newest round trip. A picture that proves less changes nothing.
+- **What a line carries for long.** Some lines let a burst through faster. When two
+  cuts in a row on a busy line have measured the same within an eighth, no proof
+  leads above their average. This ends when a cut measures something else, or when
+  more has passed above it than in any burst before that ended in a queue.
 - **Without proof** the value climbs 8% a second while at least 85% of it is
   really being sent and no queue grows. It never climbs past 1.5 times what
   arrived. Otherwise it holds.
-- **Down.** GCC's delay detector is unchanged. When it reports a growing queue on
-  a busy line, the value falls to 85% of what arrived in the newest 100 ms. When
-  the line was not busy, it falls by 15%. Only traffic that left after a cut can
-  cause the next one. Loss above 10% acts as in GCC.
-- **No report** for four round trips and the time of two packets: the value is
-  halved. Silence of the sender changes nothing.
+- **Down.** GCC's delay detector gets the first packet of each picture, because the
+  packets of one picture queue behind each other on every line. When it reports a
+  growing queue on a busy line, the value falls to 85% of what arrived between the
+  newest two pictures. When the line was not busy, it falls by 15%. Then nothing
+  leaves before the line has had the time for what is on its way, and only later
+  traffic can cause the next cut. Loss above 10% acts as in GCC.
+- **No report** for four round trips and the time of two packets, although the next
+  picture has left as well: the value is halved. A picture is reported when its last
+  packet arrives, so the next report is the first that can tell of a lost one. Until
+  a report comes, packets leave as into a new line. Silence of the sender changes
+  nothing.
 - **Opening.** Nothing is known about a new line and `estimated-bitrate` is 0.
-  Ten packets leave, and the rest waits for their report or for one second, then
-  two, then four. The receiver reports when a picture ends, so a first picture of
-  more than ten packets leaves to its end. Setting `estimated-bitrate` to 0 opens
-  the line again after the connection moved to another pair of addresses.
+  Packets leave until ten are out and one of them ends a picture. The rest waits for
+  their report or for one second, then two, then four. Setting `estimated-bitrate`
+  to 0 opens the line again after the connection moved to another pair of addresses.
 - **Pacing.** The first ten packets of a picture leave at once and the rest at the
   value. With `paced-by-transport`, for TCP, the whole picture leaves at once.
   `waiting-bytes` tells how much has not left yet.
