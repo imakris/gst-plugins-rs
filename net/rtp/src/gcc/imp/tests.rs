@@ -20,6 +20,8 @@ fn packet(size: usize, ends: bool) -> gst::Buffer {
 /// Takes `rate` bits a second. Everything in excess queues before it.
 struct Wire {
     rate: f64,
+    /// So many bytes pass at once, and are earned again while less is sent than it takes.
+    burst: f64,
     delay: Duration,
     /// Arrivals are handed over together at multiples of this time.
     lump: Duration,
@@ -33,6 +35,7 @@ struct Wire {
     silent: bool,
 
     free_at: Duration,
+    earned: f64,
     last_arrival: Duration,
     sent: usize,
 }
@@ -41,6 +44,7 @@ impl Wire {
     fn new(rate: f64) -> Self {
         Self {
             rate,
+            burst: 0.,
             delay: ms(20),
             lump: Duration::ZERO,
             held: (Duration::ZERO, Duration::ZERO),
@@ -49,6 +53,7 @@ impl Wire {
             lost: |_| false,
             silent: false,
             free_at: Duration::ZERO,
+            earned: 0.,
             last_arrival: Duration::ZERO,
             sent: 0,
         }
@@ -59,8 +64,11 @@ impl Wire {
         if (self.lost)(self.sent) {
             return None;
         }
-        self.free_at =
-            self.free_at.max(now) + Duration::seconds_f64(size as f64 * 8. / self.rate);
+        let begin = self.free_at.max(now);
+        let earned = (begin - self.free_at).as_seconds_f64() * self.rate / 8.;
+        let missing = size as f64 - (self.earned + earned).min(self.burst);
+        self.earned = (-missing).max(0.);
+        self.free_at = begin + Duration::seconds_f64(missing.max(0.) * 8. / self.rate);
         let mut arrival = self.free_at + self.delay + (self.uneven)(picture);
         if arrival >= self.held.0 && arrival < self.held.1 {
             arrival = self.held.1;
@@ -371,6 +379,60 @@ fn a_busy_line_that_becomes_slower_is_followed_at_once() {
     run.pictures_for(ms(3000), PICTURE, full);
     assert!(run.longest_way < ms(150), "{}", run.longest_way);
     assert!((1.4e6..=2.1e6).contains(&run.value()), "{}", run.value());
+}
+
+#[test]
+fn a_growing_queue_is_found_behind_the_packets_of_a_picture_that_wait_for_each_other() {
+    let mut run = Run::with_value(Wire::new(2.5e6), 3.5e6);
+    run.pictures_for(ms(3000), PICTURE, full);
+    run.longest_way = Duration::ZERO;
+    run.pictures_for(ms(10_000), PICTURE, full);
+    // A picture needs 33 ms at the value of the line, and 20 ms there.
+    assert!(run.longest_way < ms(120), "{}", run.longest_way);
+    assert!((1.9e6..=2.8e6).contains(&run.value()), "{}", run.value());
+}
+
+#[test]
+fn a_whole_picture_proves_more_than_its_front_when_the_transit_is_uneven() {
+    let mut wire = Wire::new(100e6);
+    wire.uneven = |picture| ms([0, 13, 4, 21, 8][picture as usize % 5]);
+    let mut run = Run::with_value(wire, 4e6);
+    run.state.paced_by_transport = true;
+    // The front of 11 kB in 12 ms of variation proves less than 8 Mbit/s.
+    run.pictures_for(ms(2000), PICTURE, |_| 60_000);
+    let highest = run.since(Duration::ZERO).fold(0., f64::max);
+    assert!(highest > 12e6, "{highest}");
+}
+
+#[test]
+fn a_burst_proves_no_more_than_a_step_above_what_arrived() {
+    let mut wire = Wire::new(500e3);
+    wire.burst = 100_000.;
+    wire.earned = 100_000.;
+    let mut run = Run::new(wire);
+    run.picture(10 * PACKET);
+    run.until(ms(1100));
+    // 12 kB in a round trip of 40 ms, and a quarter more.
+    assert!((2.9e6..=3.01e6).contains(&run.value()), "{}", run.value());
+}
+
+#[test]
+fn a_line_with_bursts_is_known_after_two_cuts_until_it_becomes_faster() {
+    let mut wire = Wire::new(500e3);
+    wire.burst = 100_000.;
+    let mut run = Run::with_value(wire, 400e3);
+    let mut longest = Vec::new();
+    for _ in 0..12 {
+        run.pictures_for(ms(10_000), ms(200), |_| 600);
+        run.longest_way = Duration::ZERO;
+        run.pictures_for(ms(10_000), PICTURE, full);
+        longest.push(run.longest_way.whole_milliseconds());
+    }
+    assert!(longest[6..].iter().all(|way| *way < 500), "{longest:?}");
+    run.wire.rate = 10e6;
+    run.wire.burst = 0.;
+    run.pictures_for(ms(15_000), PICTURE, full);
+    assert!(run.value() > 7e6, "{}", run.value());
 }
 
 #[test]

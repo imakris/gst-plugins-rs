@@ -13,7 +13,8 @@
 //!
 //! A line may let a burst through faster than it carries traffic for long. So one report
 //! raises the value only a step above what arrived in the newest round trip. When two cuts
-//! in a row have found the same, that is what the line carries, and bursts prove no more.
+//! in a row have found the same, that is what the line sustains, and proofs lead no higher
+//! until more has passed above it than any burst that ended in a queue.
 //!
 //! The packets of one picture queue behind each other on every line. Whether a queue grows
 //! shows from picture to picture, in the first packet of each.
@@ -47,7 +48,8 @@ const ABOVE_ARRIVED: f64 = 1.5;
 /// draft-ietf-ccwg-bbr, 5.3.3: how far above what arrives a line is tried.
 const STEP: f64 = 1.25;
 
-/// Linux, net/ipv4/tcp_bbr.c, bbr_lt_bw_ratio: two measurements this close are the same.
+/// Linux, net/ipv4/tcp_bbr.c, bbr_lt_bw_ratio: two measurements this close are the same,
+/// and their average is what the line sustains.
 const SAME: f64 = 1. / 8.;
 
 /// RFC 5348, 4.3: the lowest value is one packet in 64 s.
@@ -68,6 +70,48 @@ struct Picture {
 struct Interval {
     sent: f64,
     arrived: f64,
+}
+
+/// What a line carries for long, although it may let bursts through faster.
+#[derive(Default)]
+struct Sustained {
+    /// Bits a second that a busy line let through at the last cut.
+    last: Option<f64>,
+    /// What two cuts in a row have found.
+    rate: Option<f64>,
+    /// Bytes that have passed above it, now and at most since the last cut.
+    above: f64,
+    highest: f64,
+    /// The largest burst that ended in a queue.
+    burst: f64,
+    last_arrival: Option<Duration>,
+}
+
+impl Sustained {
+    fn cut(&mut self, arrived: f64) {
+        let last = self.last.replace(arrived);
+        self.rate = last
+            .filter(|last| (arrived - last).abs() <= SAME * last)
+            .map(|last| (arrived + last) / 2.);
+        self.burst = self.burst.max(self.highest);
+        (self.above, self.highest) = (0., 0.);
+    }
+
+    fn arrived(&mut self, arrival: Duration, bytes: usize) {
+        let before = self.last_arrival.replace(arrival);
+        if let Some((rate, before)) = self.rate.or(self.last).zip(before) {
+            let sustained = rate / 8. * (arrival - before).as_seconds_f64();
+            self.above = (self.above + bytes as f64 - sustained).max(0.);
+            self.highest = self.highest.max(self.above);
+        }
+    }
+
+    /// After each report. A larger burst than any before means that the line has changed.
+    fn check(&mut self) {
+        if self.rate.is_some() && self.above > self.burst {
+            (self.rate, self.burst) = (None, 0.);
+        }
+    }
 }
 
 pub(super) struct Line {
@@ -106,9 +150,7 @@ pub(super) struct Line {
     reported_at: Option<Duration>,
     /// Only traffic that left after the last cut can justify the next one.
     cut_after: Option<Duration>,
-    /// What a busy line let through at the last cut, and what two cuts in a row have found.
-    let_through: Option<f64>,
-    carries: Option<f64>,
+    sustained: Sustained,
     lost: usize,
     counted: usize,
     loss_judged: Option<Duration>,
@@ -134,8 +176,7 @@ impl Line {
             waiting: None,
             reported_at: None,
             cut_after: None,
-            let_through: None,
-            carries: None,
+            sustained: Sustained::default(),
             lost: 0,
             counted: 0,
             loss_judged: None,
@@ -256,6 +297,7 @@ impl Line {
             self.recent.clear();
             self.transits.clear();
             self.last_transit = None;
+            self.sustained.last_arrival = None;
         }
         let (proof, firsts) = self.absorb(now, packets);
         let observed = self.detector.update(now, &firsts);
@@ -280,10 +322,8 @@ impl Line {
                 self.rate = proof.map(|proof| proof.min(most));
             }
             Some(rate) => {
-                let judged = self.judge(now, elapsed, rate, observed, proof).max(LOWEST);
-                // It climbed past what the cuts had found, so the line has changed.
-                self.carries = self.carries.filter(|carries| judged <= carries * (1. + SAME));
-                self.rate = Some(judged);
+                let judged = self.judge(now, elapsed, rate, observed, proof);
+                self.rate = Some(judged.max(LOWEST));
             }
         }
         self.rate != before
@@ -308,7 +348,7 @@ impl Line {
                 if let Some(interval) = self.interval(None, Duration::ZERO)
                     && interval.sent >= BETA * rate
                 {
-                    self.found(interval.arrived);
+                    self.sustained.cut(interval.arrived);
                 }
                 self.reason = "loss";
                 return rate * (1. - 0.5 * loss);
@@ -325,7 +365,7 @@ impl Line {
             self.cut_after = Some(now);
             // Only a busy line shows with what arrives how much it carries.
             return if interval.sent >= BETA * rate {
-                self.found(interval.arrived);
+                self.sustained.cut(interval.arrived);
                 self.reason = "queue on a busy line";
                 rate.min(BETA * interval.arrived)
             } else {
@@ -341,7 +381,7 @@ impl Line {
             return rate;
         };
         if let Some(proof) = proof {
-            let most = (STEP * interval.arrived).min(self.carries.unwrap_or(f64::INFINITY));
+            let most = (STEP * interval.arrived).min(self.sustained.rate.unwrap_or(f64::INFINITY));
             if proof.min(most) > rate {
                 self.reason = "proof";
                 return proof.min(most);
@@ -355,14 +395,6 @@ impl Line {
             return climbed.min(ABOVE_ARRIVED * interval.arrived).max(rate);
         }
         rate
-    }
-
-    /// A busy line let this through when the value was cut.
-    fn found(&mut self, arrived: f64) {
-        let last = self.let_through.replace(arrived);
-        self.carries = last
-            .filter(|last| (arrived - last).abs() <= SAME * last)
-            .map(|last| (arrived + last) / 2.);
     }
 
     /// Takes the packets of a report over. Returns the most that one of its pictures proves,
@@ -383,6 +415,7 @@ impl Line {
                 continue;
             };
             if let Some(arrival) = packet.arrived() {
+                self.sustained.arrived(arrival, packet.size);
                 let transit = arrival - packet.departure;
                 while self.transits.back().is_some_and(|(_, last)| *last >= transit) {
                     self.transits.pop_back();
@@ -404,6 +437,7 @@ impl Line {
                 touched.push(index);
             }
         }
+        self.sustained.check();
         while self.transits.len() > 1 && self.transits[0].0 < now - TRANSIT_WINDOW {
             self.transits.pop_front();
         }
