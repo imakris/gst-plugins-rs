@@ -482,16 +482,15 @@ fn a_picture_after_an_outage_leaves_to_its_end_and_the_value_comes_back() {
     let mut run = Run::with_value(Wire::new(2.5e6), 2e6);
     run.pictures_for(ms(1000), PICTURE, full);
     run.wire.silent = true;
-    run.pictures_for(ms(3000), PICTURE, full);
+    run.pictures_for(ms(3000), PICTURE, |_| 12 * PACKET);
     run.wire.silent = false;
     // The wait has become as long as the outage was at most.
-    let left = run.left.len();
+    let (begin, left) = (run.now, run.left.len());
     run.pictures_for(ms(3000), PICTURE, |_| 12 * PACKET);
-    let whole = run.left[left..]
-        .chunk_by(|one, other| one.1 == other.1)
-        .find(|picture| picture.len() == 12)
-        .unwrap();
+    let whole = &run.left[left..left + 12];
+    assert_eq!(whole[0].1, whole[11].1);
     assert_eq!(whole[0].0, whole[11].0);
+    assert!(whole[0].0 < begin + ms(3000));
     run.pictures_for(ms(3000), PICTURE, full);
     assert!(run.value() > 1.9e6, "{}", run.value());
 }

@@ -344,7 +344,9 @@ impl Line {
                 let judged = self.judge(now, elapsed, rate, observed, proof);
                 self.rate = Some(judged.max(LOWEST));
                 if self.cut_after == Some(now) {
+                    // An interval with this pause in it would not show a busy line.
                     self.busy_until = now + self.queued(sample);
+                    self.cut_after = Some(self.busy_until);
                 }
             }
         }
