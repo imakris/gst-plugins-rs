@@ -551,7 +551,7 @@ impl State {
             self.packets_of_picture += 1;
             self.free_at = self
                 .line
-                .time_for(size)
+                .space(size)
                 .map(|time| self.free_at.unwrap_or(now) + time);
         }
         list

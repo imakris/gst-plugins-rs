@@ -136,9 +136,10 @@ pub(super) struct Line {
     variation: Duration,
     round_trip: Option<Duration>,
 
-    /// While the line is being opened: how many packets may still leave before the next
-    /// report, and whether one will come. The receiver reports when a picture ends, so one
-    /// that is longer leaves to its end.
+    /// No report since the line was opened, or since one was missed. Then only so many packets
+    /// leave before the next report, whatever the value is. The receiver reports when a
+    /// picture ends, so one that is longer leaves to its end.
+    asking: bool,
     admitted: usize,
     ended: bool,
     wait: Duration,
@@ -167,6 +168,7 @@ impl Line {
             last_transit: None,
             variation: Duration::ZERO,
             round_trip: None,
+            asking: true,
             admitted: FRONT,
             ended: false,
             wait: FIRST_WAIT,
@@ -191,16 +193,23 @@ impl Line {
         if rate.is_none() {
             *self = Self::new(self.detector.estimator);
         }
+        self.asking = rate.is_none();
         self.rate = rate;
     }
 
     /// Whether one more packet may leave without a report.
     pub(super) fn admits(&self) -> bool {
-        self.rate.is_some() || self.admitted > 0 || !self.ended
+        !self.asking || self.admitted > 0 || !self.ended
+    }
+
+    /// How long the next packet has to wait for one of these bytes. None while asking: the
+    /// report comes only after the last packet of the picture.
+    pub(super) fn space(&self, bytes: usize) -> Option<Duration> {
+        self.time_for(bytes).filter(|_| !self.asking)
     }
 
     /// How long the line needs for these bytes. None while nothing is known.
-    pub(super) fn time_for(&self, bytes: usize) -> Option<Duration> {
+    fn time_for(&self, bytes: usize) -> Option<Duration> {
         self.rate
             .map(|rate| Duration::seconds_f64(bytes as f64 * 8. / rate))
     }
@@ -230,17 +239,24 @@ impl Line {
         let Some(round_trip) = self.round_trip.filter(|_| self.rate.is_some()) else {
             return Some(since + self.wait);
         };
-        // A picture is reported when it is there, so the wait begins when the line has had
-        // the time that it needs for it.
-        let oldest = self
+        let index = self
             .pictures
             .iter()
-            .find(|picture| picture.reported.len() < picture.packets)?;
-        let through = oldest.begun + self.time_for(oldest.bytes)?;
+            .position(|picture| picture.reported.len() < picture.packets)?;
+        // When the last packet of a picture is lost, the next picture is the first whose
+        // report can tell it.
+        let next = self.pictures.get(index + 1)?;
+        let oldest = &self.pictures[index];
         let packet = oldest.bytes / oldest.packets;
         // RFC 5348, 4.3.
         let wait = (round_trip * 4_i32).max(self.time_for(2 * packet)?);
-        Some(since.max(through) + wait)
+        if self.asking {
+            return Some(since + wait);
+        }
+        // A picture is reported when it is there, so the wait begins when the line has had
+        // the time that it needs for it.
+        let through = oldest.begun + self.time_for(oldest.bytes)?;
+        Some(since.max(next.begun).max(through) + wait)
     }
 
     /// No report came although something is on its way. True when the value has changed.
@@ -251,6 +267,7 @@ impl Line {
         self.reason = "no report";
         // While nothing more leaves, silence says nothing more.
         self.waiting = None;
+        (self.asking, self.admitted, self.ended) = (true, FRONT, false);
         match &mut self.rate {
             // RFC 5348, 4.4.
             Some(rate) => {
@@ -259,7 +276,6 @@ impl Line {
             }
             // RFC 6298, 5.5.
             None => {
-                (self.admitted, self.ended) = (FRONT, false);
                 self.wait *= 2;
                 false
             }
@@ -307,7 +323,6 @@ impl Line {
 
         match self.rate {
             None => {
-                (self.admitted, self.ended) = (FRONT, false);
                 self.wait = FIRST_WAIT;
                 self.reason = "opened";
                 let arrived: usize = packets
@@ -323,6 +338,7 @@ impl Line {
                 self.rate = Some(judged.max(LOWEST));
             }
         }
+        (self.asking, self.admitted, self.ended) = (self.rate.is_none(), FRONT, false);
         self.rate != before
     }
 

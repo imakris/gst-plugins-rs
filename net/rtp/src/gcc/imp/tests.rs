@@ -449,7 +449,11 @@ fn a_missing_report_halves_the_value_and_silence_alone_does_not() {
     run.until(run.now + ms(60_000));
     assert_eq!(run.value(), before);
 
+    // The next picture would be the first to tell that the last packet of this one is lost.
     run.wire.silent = true;
+    run.picture(3 * PACKET);
+    run.until(run.now + ms(60_000));
+    assert_eq!(run.value(), before);
     run.picture(3 * PACKET);
     run.until(run.now + ms(60_000));
     assert!((run.value() - before / 2.).abs() <= 1., "{}", run.value());
@@ -458,9 +462,26 @@ fn a_missing_report_halves_the_value_and_silence_alone_does_not() {
     assert!(run.value() <= before / 8., "{}", run.value());
     run.pictures_for(ms(3_600_000), ms(10_000), |_| 300);
     assert!(run.value() > 0.);
+}
+
+#[test]
+fn a_picture_after_an_outage_leaves_to_its_end_and_the_value_comes_back() {
+    let mut run = Run::with_value(Wire::new(2.5e6), 2e6);
+    run.pictures_for(ms(1000), PICTURE, full);
+    run.wire.silent = true;
+    run.pictures_for(ms(3000), PICTURE, full);
     run.wire.silent = false;
-    run.pictures_for(ms(300), PICTURE, |_| 12 * PACKET);
-    assert!(run.value() > 7e6, "{}", run.value());
+    let (begin, left) = (run.now, run.left.len());
+    run.pictures_for(ms(1000), PICTURE, |_| 12 * PACKET);
+    let whole = run.left[left..]
+        .chunk_by(|one, other| one.1 == other.1)
+        .find(|picture| picture.len() == 12)
+        .unwrap();
+    assert_eq!(whole[0].0, whole[11].0);
+    // The wait has become as long as the outage was at most.
+    run.until(begin + ms(3000));
+    run.pictures_for(ms(3000), PICTURE, full);
+    assert!(run.value() > 1.9e6, "{}", run.value());
 }
 
 #[test]
