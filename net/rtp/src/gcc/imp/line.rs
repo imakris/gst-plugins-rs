@@ -127,10 +127,8 @@ pub(super) struct Line {
     begun: Option<Duration>,
     /// From the first one of which not everything is reported.
     pictures: VecDeque<Picture>,
-    /// Reported packets, lost ones too, the newest last.
-    recent: VecDeque<Packet>,
-    /// When the newest picture began of which something was reported.
-    newest_begun: Duration,
+    /// Reported packets, lost ones too, the newest last, each with the begin of its picture.
+    recent: VecDeque<(Duration, Packet)>,
 
     /// When a transit was reported, and its length; the first one is the shortest.
     transits: VecDeque<(Duration, Duration)>,
@@ -165,7 +163,6 @@ impl Line {
             begun: None,
             pictures: VecDeque::new(),
             recent: VecDeque::new(),
-            newest_begun: Duration::ZERO,
             transits: VecDeque::new(),
             last_transit: None,
             variation: Duration::ZERO,
@@ -290,7 +287,7 @@ impl Line {
         let clock_restarted = packets
             .iter()
             .find_map(|packet| packet.arrived())
-            .zip(self.recent.iter().rev().find_map(|packet| packet.arrived()))
+            .zip(self.recent.iter().rev().find_map(|(_, packet)| packet.arrived()))
             .is_some_and(|(arrival, last)| arrival + CLOCK_RESTART < last);
         if clock_restarted {
             self.detector = Detector::new(self.detector.estimator);
@@ -405,7 +402,6 @@ impl Line {
         for &packet in packets {
             self.counted += 1;
             self.lost += usize::from(packet.arrived().is_none());
-            self.recent.push_back(packet);
             // A packet belongs to the last picture that had begun when it left.
             let Some(index) = self
                 .pictures
@@ -414,6 +410,7 @@ impl Line {
             else {
                 continue;
             };
+            self.recent.push_back((self.pictures[index].begun, packet));
             if let Some(arrival) = packet.arrived() {
                 self.sustained.arrived(arrival, packet.size);
                 let transit = arrival - packet.departure;
@@ -441,9 +438,10 @@ impl Line {
         while self.transits.len() > 1 && self.transits[0].0 < now - TRANSIT_WINDOW {
             self.transits.pop_front();
         }
-        let last = self.recent.back().map_or(Duration::ZERO, |packet| packet.departure);
-        while self.recent[0].departure < last - PACKETS_RECEIVED_WINDOW {
-            self.recent.pop_front();
+        if let Some(&(_, last)) = self.recent.back() {
+            while self.recent[0].1.departure < last.departure - PACKETS_RECEIVED_WINDOW {
+                self.recent.pop_front();
+            }
         }
 
         let proof = touched
@@ -452,7 +450,6 @@ impl Line {
             .reduce(f64::max);
         // Reports come in order, so nothing more is said about earlier pictures.
         if let Some(&index) = touched.last() {
-            self.newest_begun = self.pictures[index].begun;
             self.pictures.drain(..index);
         }
         if self.pictures.len() > 1 && self.pictures[0].reported.len() >= self.pictures[0].packets {
@@ -492,11 +489,14 @@ impl Line {
         Some(bytes as f64 * 8. / time.as_seconds_f64())
     }
 
-    /// The newest traffic back to an earlier picture, at least so long on both clocks.
+    /// The newest traffic from the end of an earlier picture on, at least so long on both
+    /// clocks. Only whole pictures: the packets of a front leave together, so an interval that
+    /// begins among them would miss most of them.
     fn interval(&self, after: Option<Duration>, least: Duration) -> Option<Interval> {
         let mut newest: Option<(Duration, Duration)> = None;
+        let mut later = Duration::MAX;
         let (mut sent, mut arrived) = (0, 0);
-        for packet in self.recent.iter().rev() {
+        for &(begun, packet) in self.recent.iter().rev() {
             if after.is_some_and(|after| packet.departure <= after) {
                 return None;
             }
@@ -505,7 +505,7 @@ impl Line {
                     *newest.get_or_insert((packet.departure, arrival));
                 let departures = last_departure - packet.departure;
                 let arrivals = last_arrival - arrival;
-                if packet.departure < self.newest_begun
+                if begun < later
                     && departures >= least
                     && arrivals >= least.max(ARRIVAL_UNIT)
                 {
@@ -514,6 +514,7 @@ impl Line {
                         arrived: arrived as f64 * 8. / arrivals.as_seconds_f64(),
                     });
                 }
+                later = begun;
                 arrived += packet.size;
             }
             if newest.is_some() {

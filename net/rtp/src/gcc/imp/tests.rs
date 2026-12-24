@@ -248,12 +248,14 @@ fn an_unknown_line_gets_ten_packets_and_the_rest_at_what_they_showed() {
     run.picture(32 * PACKET);
     assert_eq!(run.value(), 0.);
     assert_eq!(run.left.len(), 10);
-    // Ten packets need 19.2 ms on this line, and 40 ms there and back.
+    // The first picture needs 15.4 ms on this line, and 40 ms there and back. Its report
+    // proves the line, but no more than a quarter above what arrived in this time.
     run.until(ms(1055));
     assert_eq!(run.left.len(), 10);
-    run.until(ms(1070));
-    assert!((3e6..=5e6).contains(&run.value()), "{}", run.value());
-    run.until(ms(1200));
+    run.until(ms(1056));
+    let step = 1.25 * (8 * PACKET * 8) as f64 / 55.36e-3;
+    assert!((run.value() - step).abs() < 0.01 * step, "{}", run.value());
+    run.until(ms(1300));
     assert_eq!(run.left.len(), 40);
     let gaps = run.left[18..].windows(2).map(|pair| pair[1].0 - pair[0].0);
     assert!(gaps.min().unwrap() > Duration::ZERO);
@@ -300,11 +302,13 @@ fn another_way_is_opened_again_and_old_packets_say_nothing_about_it() {
 }
 
 #[test]
-fn the_front_of_a_picture_raises_the_value_at_once_and_never_above_the_line() {
+fn proofs_raise_the_value_by_a_quarter_in_each_round_trip_and_never_above_the_line() {
     for paced_by_transport in [false, true] {
         let mut run = Run::with_value(Wire::new(10e6), 1e6);
         run.state.paced_by_transport = paced_by_transport;
-        run.pictures_for(ms(600), PICTURE, full);
+        // Ten steps lead from 1 to 9 Mbit/s. A round trip takes two pictures here, and the
+        // step after it is seen one picture later.
+        run.pictures_for(ms(1000), PICTURE, full);
         assert!((7e6..=10e6).contains(&run.value()), "{}", run.value());
         run.pictures_for(ms(5000), PICTURE, full);
         let highest = run.since(Duration::ZERO).fold(0., f64::max);
@@ -448,7 +452,7 @@ fn a_missing_report_halves_the_value_and_silence_alone_does_not() {
     run.wire.silent = true;
     run.picture(3 * PACKET);
     run.until(run.now + ms(60_000));
-    assert_eq!(run.value(), before / 2.);
+    assert!((run.value() - before / 2.).abs() <= 1., "{}", run.value());
 
     run.pictures_for(ms(1000), PICTURE, |_| 3 * PACKET);
     assert!(run.value() <= before / 8., "{}", run.value());
