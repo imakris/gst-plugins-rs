@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! What the line carries, learned from the pictures that cross it.
+//!
+//! All packets of one picture are one group. Its first packets, ten at most, are its front
+//! and leave without a gap, so they show the line even when the whole picture is small or
+//! the sender spaces the rest. What a group carried is its bytes after the first packet
+//! divided by the longest of three times: from its first to its last departure, from its
+//! first to its last arrival, and from its first departure to its last arrival without the
+//! shortest transit seen lately. A sender that spaces itself, a line that delivers in lumps
+//! and a carrier that hands over everything at once each hide the line in one of them. The
+//! measured variation of the transit is added, so the result is a lower bound.
+//!
+//! Time comes from the caller and is that of the reports' departures.
+
+use super::{
+    BETA, DELAY_UPDATE_INTERVAL, Detector, Estimator, LOSS_DECREASE_THRESHOLD,
+    LOSS_UPDATE_INTERVAL, NetworkUsage, PACKETS_RECEIVED_WINDOW, Packet,
+};
+use std::collections::VecDeque;
+use time::Duration;
+
+/// RFC 6928, section 2: what may be sent into a line that nothing is known about.
+pub(super) const FRONT: usize = 10;
+
+/// draft-ietf-ccwg-bbr, 2.16.1: how long the shortest transit counts. The clocks of two
+/// computers drift apart, so an old one says nothing.
+const TRANSIT_WINDOW: Duration = Duration::seconds(10);
+
+/// draft-holmer-rmcat-transport-wide-cc-extensions: the unit of the arrival times.
+const ARRIVAL_UNIT: Duration = Duration::microseconds(250);
+
+/// RFC 6298, 2.1: how long the first report is waited for.
+const FIRST_WAIT: Duration = Duration::seconds(1);
+
+/// draft-ietf-rmcat-gcc-02, 5.5: the climb in a second, and its bound over what arrived.
+const CLIMB: f64 = 1.08;
+const ABOVE_ARRIVED: f64 = 1.5;
+
+/// RFC 5348, 4.3: the lowest value is one packet in 64 s.
+const LOWEST: f64 = 1_200. * 8. / 64.;
+
+/// The arrival clock of the reports has 24 bits of 64 ms and begins anew after 12 days.
+const CLOCK_RESTART: Duration = Duration::days(1);
+
+/// A picture that leaves or has left, and what was reported about it.
+struct Picture {
+    begun: Duration,
+    packets: usize,
+    bytes: usize,
+    reported: Vec<Packet>,
+}
+
+/// The newest traffic on both clocks, in bits a second.
+struct Interval {
+    sent: f64,
+    arrived: f64,
+}
+
+pub(super) struct Line {
+    /// Bits a second. None: nothing is known yet, the line is being opened.
+    rate: Option<f64>,
+
+    /// Why the value changed last.
+    pub(super) reason: &'static str,
+
+    pub(super) detector: Detector,
+
+    /// When the line was opened with its first packet.
+    begun: Option<Duration>,
+    /// From the first one of which not everything is reported.
+    pictures: VecDeque<Picture>,
+    /// Reported packets, lost ones too, the newest last.
+    recent: VecDeque<Packet>,
+
+    /// When a transit was reported, and its length; the first one is the shortest.
+    transits: VecDeque<(Duration, Duration)>,
+    last_transit: Option<(Duration, Duration)>,
+    variation: Duration,
+    round_trip: Option<Duration>,
+
+    /// While the line is being opened: how many packets may still leave before the next
+    /// report, and whether one will come. The receiver reports when a picture ends, so one
+    /// that is longer leaves to its end.
+    admitted: usize,
+    ended: bool,
+    wait: Duration,
+    /// Since when a report is waited for.
+    waiting: Option<Duration>,
+
+    reported_at: Option<Duration>,
+    /// Only traffic that left after the last cut can justify the next one.
+    cut_after: Option<Duration>,
+    lost: usize,
+    counted: usize,
+    loss_judged: Option<Duration>,
+}
+
+impl Line {
+    pub(super) fn new(estimator: Estimator) -> Self {
+        Self {
+            rate: None,
+            reason: "",
+            detector: Detector::new(estimator),
+            begun: None,
+            pictures: VecDeque::new(),
+            recent: VecDeque::new(),
+            transits: VecDeque::new(),
+            last_transit: None,
+            variation: Duration::ZERO,
+            round_trip: None,
+            admitted: FRONT,
+            ended: false,
+            wait: FIRST_WAIT,
+            waiting: None,
+            reported_at: None,
+            cut_after: None,
+            lost: 0,
+            counted: 0,
+            loss_judged: None,
+        }
+    }
+
+    /// Bits a second; 0 while nothing is known.
+    pub(super) fn rate(&self) -> u32 {
+        self.rate.map_or(0, |rate| rate.max(1.) as u32)
+    }
+
+    /// Sets the value from outside. None opens the line, as for another pair of addresses:
+    /// nothing learned on the way before says anything about it.
+    pub(super) fn set_rate(&mut self, rate: Option<f64>) {
+        if rate.is_none() {
+            *self = Self::new(self.detector.estimator);
+        }
+        self.rate = rate;
+    }
+
+    /// Whether one more packet may leave without a report.
+    pub(super) fn admits(&self) -> bool {
+        self.rate.is_some() || self.admitted > 0 || !self.ended
+    }
+
+    /// How long the line needs for these bytes. None while nothing is known.
+    pub(super) fn time_for(&self, bytes: usize) -> Option<Duration> {
+        self.rate
+            .map(|rate| Duration::seconds_f64(bytes as f64 * 8. / rate))
+    }
+
+    /// Called directly before a packet leaves, so that its departure is not earlier.
+    pub(super) fn leaves(&mut self, now: Duration, bytes: usize, begins: bool, ends: bool) {
+        self.begun.get_or_insert(now);
+        if begins || self.pictures.is_empty() {
+            self.pictures.push_back(Picture {
+                begun: now,
+                packets: 0,
+                bytes: 0,
+                reported: Vec::new(),
+            });
+        }
+        let picture = self.pictures.back_mut().unwrap();
+        picture.packets += 1;
+        picture.bytes += bytes;
+        self.admitted = self.admitted.saturating_sub(1);
+        self.ended |= ends;
+        self.waiting.get_or_insert(now);
+    }
+
+    /// When the wait for a report ends.
+    pub(super) fn due(&self) -> Option<Duration> {
+        let since = self.waiting?;
+        let Some(round_trip) = self.round_trip.filter(|_| self.rate.is_some()) else {
+            return Some(since + self.wait);
+        };
+        // A picture is reported when it is there, so the wait begins when the line has had
+        // the time that it needs for it.
+        let oldest = self
+            .pictures
+            .iter()
+            .find(|picture| picture.reported.len() < picture.packets)?;
+        let through = oldest.begun + self.time_for(oldest.bytes)?;
+        let packet = oldest.bytes / oldest.packets;
+        // RFC 5348, 4.3.
+        let wait = (round_trip * 4_i32).max(self.time_for(2 * packet)?);
+        Some(since.max(through) + wait)
+    }
+
+    /// No report came although something is on its way. True when the value has changed.
+    pub(super) fn overdue(&mut self, now: Duration) -> bool {
+        if self.due().is_none_or(|due| now < due) {
+            return false;
+        }
+        self.reason = "no report";
+        // While nothing more leaves, silence says nothing more.
+        self.waiting = None;
+        match &mut self.rate {
+            // RFC 5348, 4.4.
+            Some(rate) => {
+                *rate = (*rate / 2.).max(LOWEST);
+                true
+            }
+            // RFC 6298, 5.5.
+            None => {
+                (self.admitted, self.ended) = (FRONT, false);
+                self.wait *= 2;
+                false
+            }
+        }
+    }
+
+    /// A report has arrived. True when the value has changed.
+    pub(super) fn report(&mut self, now: Duration, packets: &[Packet]) -> bool {
+        // What left before the line was opened went another way.
+        let Some(begun) = self.begun else {
+            return false;
+        };
+        let packets = &packets[packets.partition_point(|packet| packet.departure < begun)..];
+        let Some(newest) = packets.last().map(|packet| packet.departure) else {
+            return false;
+        };
+        let before = self.rate;
+        let elapsed = self.reported_at.map_or(Duration::ZERO, |last| now - last);
+        self.reported_at = Some(now);
+
+        // RFC 5348, 4.3.
+        let sample = now - newest;
+        self.round_trip = Some(self.round_trip.map_or(sample, |old| old * 0.9_f64 + sample * 0.1_f64));
+
+        let clock_restarted = packets
+            .iter()
+            .find_map(|packet| packet.arrived())
+            .zip(self.recent.iter().rev().find_map(|packet| packet.arrived()))
+            .is_some_and(|(arrival, last)| arrival + CLOCK_RESTART < last);
+        if clock_restarted {
+            self.detector = Detector::new(self.detector.estimator);
+            self.recent.clear();
+            self.transits.clear();
+            self.last_transit = None;
+        }
+        let observed = self.detector.update(now, packets);
+        let proof = self.absorb(now, packets);
+
+        let on_its_way = self
+            .pictures
+            .iter()
+            .any(|picture| picture.reported.len() < picture.packets);
+        self.waiting = on_its_way.then_some(now);
+
+        match self.rate {
+            None => {
+                (self.admitted, self.ended) = (FRONT, false);
+                self.wait = FIRST_WAIT;
+                self.reason = "opened";
+                self.rate = proof;
+            }
+            Some(rate) => {
+                let judged = self.judge(now, newest, elapsed, rate, observed, proof);
+                self.rate = Some(judged.max(LOWEST));
+            }
+        }
+        self.rate != before
+    }
+
+    fn judge(
+        &mut self,
+        now: Duration,
+        newest: Duration,
+        elapsed: Duration,
+        rate: f64,
+        observed: bool,
+        proof: Option<f64>,
+    ) -> f64 {
+        // draft-ietf-rmcat-gcc-02, section 6. Among so few packets that a single lost one
+        // is above the limit, the loss is not known.
+        if now - *self.loss_judged.get_or_insert(now) >= LOSS_UPDATE_INTERVAL
+            && self.counted as f64 * LOSS_DECREASE_THRESHOLD >= 1.
+        {
+            let loss = self.lost as f64 / self.counted as f64;
+            (self.lost, self.counted, self.loss_judged) = (0, 0, Some(now));
+            if loss > LOSS_DECREASE_THRESHOLD {
+                self.reason = "loss";
+                return rate * (1. - 0.5 * loss);
+            }
+        }
+
+        if self.detector.usage == NetworkUsage::Over {
+            if !observed {
+                return rate;
+            }
+            let Some(interval) = self.interval(self.cut_after) else {
+                return rate;
+            };
+            self.cut_after = Some(newest);
+            // Only a busy line shows with what arrives how much it carries.
+            return if interval.sent >= BETA * rate {
+                self.reason = "queue on a busy line";
+                rate.min(BETA * interval.arrived)
+            } else {
+                self.reason = "queue";
+                BETA * rate
+            };
+        }
+
+        if let Some(proof) = proof
+            && proof > rate
+        {
+            self.reason = "proof";
+            return proof;
+        }
+
+        // Without proof the value climbs only while it is really being used.
+        if self.detector.usage == NetworkUsage::Normal
+            && let Some(interval) = self.interval(None)
+            && interval.sent >= BETA * rate
+        {
+            self.reason = "climb";
+            let climbed = rate * CLIMB.powf(elapsed.as_seconds_f64().min(1.));
+            return climbed.min(ABOVE_ARRIVED * interval.arrived).max(rate);
+        }
+        rate
+    }
+
+    /// Takes the packets of a report over. Returns the most that one of its pictures proves.
+    fn absorb(&mut self, now: Duration, packets: &[Packet]) -> Option<f64> {
+        let mut touched = Vec::new();
+        for &packet in packets {
+            self.counted += 1;
+            self.lost += usize::from(packet.arrived().is_none());
+            self.recent.push_back(packet);
+            // A packet belongs to the last picture that had begun when it left.
+            let Some(index) = self
+                .pictures
+                .iter()
+                .rposition(|picture| picture.begun <= packet.departure)
+            else {
+                continue;
+            };
+            if let Some(arrival) = packet.arrived() {
+                let transit = arrival - packet.departure;
+                while self.transits.back().is_some_and(|(_, last)| *last >= transit) {
+                    self.transits.pop_back();
+                }
+                self.transits.push_back((now, transit));
+                // RFC 3550, 6.4.1, from picture to picture: within one the packets queue
+                // behind each other. After a long pause the clocks have drifted apart.
+                if self.pictures[index].reported.is_empty()
+                    && let Some((at, last)) = self.last_transit.replace((now, transit))
+                    && now - at < TRANSIT_WINDOW
+                {
+                    self.variation += ((transit - last).abs() - self.variation) / 16_i32;
+                }
+            }
+            self.pictures[index].reported.push(packet);
+            if touched.last() != Some(&index) {
+                touched.push(index);
+            }
+        }
+        while self.transits.len() > 1 && self.transits[0].0 < now - TRANSIT_WINDOW {
+            self.transits.pop_front();
+        }
+        let last = self.recent.back().map_or(Duration::ZERO, |packet| packet.departure);
+        while self.recent[0].departure < last - PACKETS_RECEIVED_WINDOW {
+            self.recent.pop_front();
+        }
+
+        let proof = touched
+            .iter()
+            .filter_map(|&index| self.proof(&self.pictures[index].reported))
+            .reduce(f64::max);
+        // Reports come in order, so nothing more is said about earlier pictures.
+        if let Some(&index) = touched.last() {
+            self.pictures.drain(..index);
+        }
+        if self.pictures.len() > 1 && self.pictures[0].reported.len() >= self.pictures[0].packets {
+            self.pictures.pop_front();
+        }
+        proof
+    }
+
+    fn proof(&self, packets: &[Packet]) -> Option<f64> {
+        let front = self.carried(&packets[..packets.len().min(FRONT)])?;
+        let whole = self.carried(packets)?;
+        Some(front.min(ABOVE_ARRIVED * whole))
+    }
+
+    /// Bits a second that these packets of one picture proved.
+    fn carried(&self, packets: &[Packet]) -> Option<f64> {
+        let mut arrived = packets
+            .iter()
+            .filter_map(|packet| packet.arrived().map(|arrival| (packet.departure, arrival, packet.size)));
+        let first = arrived.next()?;
+        let (mut departure, mut arrival, mut bytes) = (first.0, first.1, 0);
+        for packet in arrived {
+            departure = departure.max(packet.0);
+            arrival = arrival.max(packet.1);
+            bytes += packet.2;
+        }
+        if bytes == 0 {
+            return None;
+        }
+        let shortest = self.transits.front()?.1;
+        let time = (departure - first.0)
+            .max(arrival - first.1)
+            .max(arrival - first.0 - shortest)
+            + self.variation
+            + ARRIVAL_UNIT;
+        Some(bytes as f64 * 8. / time.as_seconds_f64())
+    }
+
+    /// The newest traffic that takes a full interval on both clocks.
+    fn interval(&self, after: Option<Duration>) -> Option<Interval> {
+        let mut newest: Option<(Duration, Duration)> = None;
+        let (mut sent, mut arrived) = (0, 0);
+        for packet in self.recent.iter().rev() {
+            if after.is_some_and(|after| packet.departure <= after) {
+                return None;
+            }
+            if let Some(arrival) = packet.arrived() {
+                let (last_departure, last_arrival) =
+                    *newest.get_or_insert((packet.departure, arrival));
+                let departures = last_departure - packet.departure;
+                let arrivals = last_arrival - arrival;
+                if departures >= DELAY_UPDATE_INTERVAL && arrivals >= DELAY_UPDATE_INTERVAL {
+                    return Some(Interval {
+                        sent: sent as f64 * 8. / departures.as_seconds_f64(),
+                        arrived: arrived as f64 * 8. / arrivals.as_seconds_f64(),
+                    });
+                }
+                arrived += packet.size;
+            }
+            if newest.is_some() {
+                sent += packet.size;
+            }
+        }
+        None
+    }
+}

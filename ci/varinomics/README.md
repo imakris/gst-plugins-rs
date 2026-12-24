@@ -1,6 +1,6 @@
 # Varinomics RTP component releases
 
-The `vnm-gcc` branch keeps the desktop idle-feedback correction in the ordinary
+The `vnm-gcc` branch keeps a line estimate for desktop pictures in the ordinary
 upstream GCC module. GitHub Actions builds only `gst-plugin-rtp`; the result is
 the normal `gstrsrtp` plugin and `rtpgccbwe` element. Application builds download
 the binary release and do not run Cargo or compile this fork.
@@ -11,43 +11,40 @@ updating it. Windows x64 targets the MSVC GStreamer runtime shared by the MSVC
 and LLVM-MinGW application editions. Linux x64 targets Ubuntu 24.04, glibc 2.39
 and distribution GStreamer 1.24 or newer. It is not a musl build.
 
-## Congestion control in 0.15.4-vnm.2
+## The estimate of the line
 
-When a desktop sends little data, its received bitrate can be far below
-the available bandwidth. The controller measures the same packets against
-the sender clock to estimate how much of the budget was used. If the sender
-used less than 85% and extra queueing delay fits within the pacer's 30 ms
-budget, each fresh delay-based cut keeps 85% of the current estimate. Further
-limited cuts require 100 ms of new sender observations. GCC responds normally
-to recent loss, a binding loss limit or queue growth beyond the pacer budget.
+GCC derives its value from continuous traffic. A desktop sends little or nothing
+for seconds and then a large picture, so the value here is measured on the
+packets of each picture (`net/rtp/src/gcc/imp/line.rs`).
 
-After a limited cut, a full 100 ms of new packets within one packet group's
-timing tolerance (5 ms) of the earlier baseline permits 5% recovery steps
-toward the previous estimate. That opportunity ends one second after the
-first limited cut, on a 250 ms sender gap, loss or an ordinary cut. Silence
-alone cannot raise the estimate. The independent loss controller and
-configured bitrate limits still apply.
+- **Proof.** The first ten packets of a picture leave without a gap. What they
+  carried is their bytes after the first packet divided by the longest of three
+  times: first to last departure, first to last arrival, and first departure to
+  last arrival without the shortest transit of the last 10 s. The variation of
+  the transit is added to the time. A report raises the value to that figure at
+  once, to at most 1.5 times what the whole picture carried. A picture that
+  proves less changes nothing.
+- **Without proof** the value climbs 8% a second while at least 85% of it is
+  really being sent and no queue grows. It never climbs past 1.5 times what
+  arrived. Otherwise it holds.
+- **Down.** GCC's delay detector is unchanged. When it reports a growing queue on
+  a busy line, the value falls to 85% of what arrived in the newest 100 ms. When
+  the line was not busy, it falls by 15%. Only traffic that left after a cut can
+  cause the next one. Loss above 10% acts as in GCC.
+- **No report** for four round trips and the time of two packets: the value is
+  halved. Silence of the sender changes nothing.
+- **Opening.** Nothing is known about a new line and `estimated-bitrate` is 0.
+  Ten packets leave, and the rest waits for their report or for one second, then
+  two, then four. The receiver reports when a picture ends, so a first picture of
+  more than ten packets leaves to its end. Setting `estimated-bitrate` to 0 opens
+  the line again after the connection moved to another pair of addresses.
+- **Pacing.** The first ten packets of a picture leave at once and the rest at the
+  value. With `paced-by-transport`, for TCP, the whole picture leaves at once.
+  `waiting-bytes` tells how much has not left yet.
 
-## Full delay cuts in 0.15.4-vnm.4
-
-A queue beyond 30 ms still triggers the full cut on overuse. When a busy
-sender encounters a sharp slowdown, the one-second average can include
-traffic delivered before the change. GCC can lower the target to 85% of
-recent delivery if at least 100 ms of ordered receiver feedback shows
-more than 30 ms of queue growth at both the completed group and its closing
-packet. This requires a sender using at least 85% of its estimate.
-
-After a deep cut during light use or a measured service drop, GCC can
-probe toward the previous estimate in steps of up to 5%. Each step needs
-fresh, loss-free traffic over at least 100 ms on both clocks, at least
-85% utilization on each, normal delay classification and packets within
-5 ms of the earlier minimum delay. After a measured service drop, delivery
-must first exceed that measured rate by at least 5%.
-
-A 250 ms sender gap discards the packet history. The earlier bounds can
-still limit a probe, but only new traffic can earn it. Loss and explicit
-estimator or rate resets cancel the opportunity. The controller cannot
-predict a sudden capacity drop before receiver feedback arrives.
+The element has no limits of its own. `min-bitrate` and `max-bitrate` are gone;
+the application limits its encoder. `webrtcsink` in this tree still sets them, so it
+does not work with this element. We do not build it.
 
 ## Build and publish
 
@@ -72,12 +69,12 @@ the application reuses the downloaded component.
 
 ## Qualification
 
-Each producer job builds the unmodified upstream RTP package and the patched
-package against the same SDK. It runs the GCC unit regressions and the native
-TWCC/pacer fixture: the stock package must reproduce the low budget, while the
-patched package must preserve its budget through sparse healthy feedback and
-still react to fresh congestion and loss. Feedback timestamps are synthetic;
-this is not a physical-network, capture or encoder measurement.
+Each producer job builds the patched package and the unmodified upstream RTP
+package against the same SDK. It runs the unit tests of the estimator, where made-up
+lines answer the element's packets in made-up time, and the native fixture, which
+reads the plugin's public interface: opening, proof, sparse traffic, congestion,
+loss and pacing. Feedback timestamps are synthetic; this is not a
+physical-network, capture or encoder measurement.
 
 The job seeds a plugin registry with the stock package, then verifies discovery
 of the patched package through the application-local plugin path. It repeats

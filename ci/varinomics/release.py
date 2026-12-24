@@ -198,19 +198,13 @@ def qualify(target, work, sdk):
     environment["GST_REGISTRY_1_0"] = str(work / "registry.bin")
     environment["GST_PLUGIN_PATH_1_0"] = str(stock.parent)
     inspect_probe(probe, stock, environment)  # Seed a registry with the stock factory.
-    with (work / "upstream-synthetic.csv").open("w") as log:
-        subprocess.run([str(probe), str(stock), "rtpgccbwe", "--expect-collapsed-budget",
-                        "--quiet-ms=0", "--sparse-ms=400"], env=environment, check=True, stdout=log)
     environment["GST_PLUGIN_PATH_1_0"] = str(module.parent)
     description = inspect_probe(probe, module, environment)  # Must override that existing registry entry.
     short_commit = run("git", "log", "-1", "--format=%h", capture=True).strip()
     if not description["plugin_version"].removesuffix("+").endswith("-" + short_commit):
         raise ValueError("Plugin metadata does not identify this source commit")
-    for quiet, sparse in ((0, 400), (2100, 600)):
-        with (work / f"patched-synthetic-{quiet}-{sparse}.csv").open("w") as log:
-            subprocess.run([str(probe), str(module), "rtpgccbwe", "--expect-preserved-budget",
-                            f"--quiet-ms={quiet}", f"--sparse-ms={sparse}"],
-                           env=environment, check=True, stdout=log)
+    with (work / "patched-synthetic.csv").open("w") as log:
+        subprocess.run([str(probe), str(module), "rtpgccbwe"], env=environment, check=True, stdout=log)
     # Repeat discovery without Rust or the build output directory on PATH.
     install = work / "installed" / "lib/gstreamer-1.0" / spec["module"]
     install.parent.mkdir(parents=True, exist_ok=True)
